@@ -5,6 +5,7 @@
 // ============================================================
 
 const express = require("express");
+const { addPageNumbers } = require("../../../lib/pdfPageNumbers");
 const router = express.Router();
 const path = require("path");
 const fs = require("fs");
@@ -12,6 +13,8 @@ const pool = require("../../../config/db");
 const verifyToken = require("../../../middware/authentication");
 const Handlebars = require("handlebars");
 const chromiumPdfGenerator = require("../../../lib/chromiumPdfGenerator");
+const companySettings = require("../../../controllers/helpers/companySettings");
+const exportFilename = require("../../../controllers/helpers/exportFilename");
 const syncPublications = require("../../../services/sync/publication.service");
 
 // ── Payrollclass → DB name map ────────────────────────────
@@ -327,8 +330,11 @@ router.post("/generate", verifyToken, async (req, res) => {
     ]);
 
     // ── 8. Fetch generated rows ────────────────────────
+    // ac_months exists only in the master DB, and `conn` is now on the
+    // payroll class DB (raw connections are not auto-qualified), so name
+    // the master DB explicitly.
     const [monthData] = await conn.query(
-      `SELECT mthdesc FROM ac_months WHERE cmonth = ? LIMIT 1`,
+      `SELECT mthdesc FROM ${pool.qualify("ac_months")} WHERE cmonth = ? LIMIT 1`,
       [inputMonth],
     );
 
@@ -376,7 +382,7 @@ router.post("/generate", verifyToken, async (req, res) => {
     // ── Safe connection return — same pattern as adminPayslip ──
     if (switchedDb) {
       try {
-        await conn.query(`USE \`hicaddata\``);
+        await conn.query(`USE \`${pool.getMasterDb()}\``);
         conn.release();
       } catch (_) {
         console.warn("⚠️ Failed to reset DB context — destroying connection.");
@@ -410,14 +416,14 @@ router.post("/pdf", verifyToken, async (req, res) => {
 
   try {
     const showStamp = !!stamp;
-    const logoDataUrl = imageDataUrl("logo.png");
+    const company = await companySettings.getTemplateFields(); // name, address, logo
     const stampDataUrl = showStamp ? imageDataUrl("cpo-stamp.png") : "";
 
     // single employee array — the template iterates {{#each employees}}
     const html = payslipTemplate()(
       {
+        ...company,
         payDate: new Date(),
-        logoDataUrl,
         stampDataUrl,
         showStamp,
         employees: [{ ...data, stampDataUrl, showStamp }],
@@ -425,16 +431,24 @@ router.post("/pdf", verifyToken, async (req, res) => {
       { helpers: PAYSLIP_HELPERS },
     );
 
-    const pdf = await chromiumPdfGenerator.generateFromHTML(html, {
+    const pdf = await addPageNumbers(await chromiumPdfGenerator.generateFromHTML(html, {
       format: "A5",
       landscape: false,
       margin: { top: "5mm", right: "5mm", bottom: "5mm", left: "5mm" },
       timeout: 30000,
       priority: "high", // staff payslips go before report batches
-    });
+    }));
 
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", "attachment; filename=payslip.pdf");
+    exportFilename.setDownloadHeaders(
+      res,
+      await exportFilename.forRequest(req, {
+        report: "payslip",
+        payrollClass: "",
+        filters: { SvcNo: data.employee_id || data.numb },
+        period: { year: data.payroll_year, month: data.payroll_month },
+        ext: "pdf",
+      }),
+    );
     res.setHeader("Cache-Control", "no-store");
     return res.send(Buffer.from(pdf)); // puppeteer returns a Uint8Array
   } catch (err) {

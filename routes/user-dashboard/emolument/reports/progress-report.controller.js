@@ -3,7 +3,8 @@
 const path = require("path");
 const BaseReportController = require("../../../../controllers/Reports/reportsFallbackController");
 const reportsService = require("./reports.service");
-const { wantsExcel, sendExcelReport } = require("../report-excel.helper");
+const { wantsExcel, sendExcelReport, reportFilename } = require("../report-excel.helper");
+const exportFilename = require("../../../../controllers/helpers/exportFilename");
 
 const TEMPLATE_PATH = path.join(
   __dirname,
@@ -221,7 +222,7 @@ class ProgressReportController extends BaseReportController {
           emptyFilterSummary: "All Ships",
           preparedBy: vm.preparedBy,
           columns: [
-            { header: "S/N", key: "sn", width: 6, align: "center" },
+            { header: "S/N", key: "sn", width: 5, align: "center" },
             { header: "Ship", key: "shipName", width: 30 },
             { header: "Command", key: "commandName", width: 28 },
             { header: "Total", key: "total", width: 10, numeric: true },
@@ -261,10 +262,11 @@ class ProgressReportController extends BaseReportController {
         },
       );
 
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-        "Content-Disposition",
-        `inline; filename=progress-report-${now.toISOString().slice(0, 10)}.pdf`,
+      exportFilename.setDownloadHeaders(
+        res,
+        await reportFilename("progress-report", buildViewModel(rows, query, req, now).filterSummary, "pdf"),
+        undefined,
+        "inline",
       );
       return res.send(pdfBuffer);
     } catch (err) {

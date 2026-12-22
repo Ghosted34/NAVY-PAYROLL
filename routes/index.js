@@ -1,5 +1,6 @@
 //Auth
 const unifiedLoginRoutes = require("./auth/unifiedLogin");
+const sessionLockRoutes = require("./auth/sessionLock");
 
 //Dashboard
 const statsRoutes = require("./dashboard/stats");
@@ -116,6 +117,10 @@ const emolRolesRoutes = require("../routes/user-dashboard/emolument/admin/roles.
 const formViewRoutes = require("../routes/user-dashboard/emolument/admin/form-view.routes");
 //-- accept verified --
 const acceptVerifiedRoutes = require("../routes/user-dashboard/emolument/admin/accept-verified.routes");
+//-- review & approve (any ship / command) --
+const formReviewRoutes = require("../routes/user-dashboard/emolument/admin/form-review.routes");
+//-- SMS personnel yet to fill (Control System) --
+const smsNotifyRoutes = require("../routes/user-dashboard/emolument/admin/sms-notify.routes");
 //-- audit --
 const emolumentAuditRoutes = require("../routes/user-dashboard/emolument/audit/audit.routes");
 //-- form --
@@ -143,6 +148,7 @@ const emolumentTicketsRoutes = require("../routes/user-dashboard/emolument/ticke
 const salaryscaleuploadRoutes = require("./file-upload-helper/salaryscaleupload");
 const personnelUploadRoutes = require("./file-upload-helper/personnelUpload");
 const paydedUploadRoutes = require("./file-upload-helper/paydedUpload");
+const variationUploadRoutes = require("./file-upload-helper/variationUpload");
 const inputDocumentationUploadRoutes = require("./file-upload-helper/inputDocumentationUpload");
 
 //Helpers
@@ -152,6 +158,7 @@ const logServiceRoutes = require("./helpers/logRoutes");
 module.exports = (app) => {
   //auth
   app.use("/auth/users", unifiedLoginRoutes);
+  app.use("/api/session", sessionLockRoutes); // lock screen
 
   //dashboard
   app.use("/stats", statsRoutes);
@@ -263,6 +270,8 @@ module.exports = (app) => {
     emolRolesRoutes,
     formViewRoutes,
     acceptVerifiedRoutes,
+    formReviewRoutes,
+    smsNotifyRoutes,
   );
   //-- audit --
   app.use("/audit", emolumentAuditRoutes);
@@ -296,6 +305,7 @@ module.exports = (app) => {
   app.use("/api/v1", salaryscaleuploadRoutes);
   app.use("/batchpersonnel", personnelUploadRoutes);
   app.use("/batchpayded", paydedUploadRoutes);
+  app.use("/batchvariation", variationUploadRoutes);
   app.use("/batchdocumentation", inputDocumentationUploadRoutes);
 
   //helpers

@@ -2,8 +2,10 @@ const express = require("express");
 const router = express.Router();
 const jwt = require("jsonwebtoken");
 const verifyToken = require("../../middware/authentication");
+const { currentDisplayName } = require('../../utils/displayName');
 const pool = require("../../config/db");
 const { assertHierarchyAccess } = require("../../middware/hierarchyGuard");
+const maintenance = require("../../lib/maintenance");
 
 const SECRET = process.env.JWT_SECRET;
 
@@ -111,6 +113,10 @@ router.post("/switch-class", verifyToken, async (req, res) => {
     const selectedClass = classRows[0];
     const targetDbName = selectedClass.db_name;
 
+    if (maintenance.blocks(targetDbName)) {
+      return res.status(503).json({ maintenance: true, error: maintenance.message() });
+    }
+
     // ── Hierarchy check ──────────────────────────────────────────────────────
     // User may only switch to their own class or one ranked below (higher code).
     if (!(await assertHierarchyAccess(req, res, targetDbName))) return;
@@ -124,7 +130,7 @@ router.post("/switch-class", verifyToken, async (req, res) => {
 
     const newPayload = {
       user_id: req.user_id,
-      full_name: req.user_fullname,
+      full_name: await currentDisplayName(req.user_id, req.user_fullname),
       role: req.user_role,
       primary_class: req.primary_class,
       current_class: targetDbName,
@@ -185,10 +191,14 @@ router.post("/reset-to-primary", verifyToken, async (req, res) => {
   try {
     const DISPLAY_MAPPING = await getDISPLAY_MAPPING();
 
+    if (maintenance.blocks(req.primary_class)) {
+      return res.status(503).json({ maintenance: true, error: maintenance.message() });
+    }
+
     // Create new JWT with current_class reset to primary_class
     const newPayload = {
       user_id: req.user_id,
-      full_name: req.user_fullname,
+      full_name: await currentDisplayName(req.user_id, req.user_fullname),
       role: req.user_role,
       primary_class: req.primary_class,
       current_class: req.primary_class, // Reset to primary (e.g., back to 'hicaddata')

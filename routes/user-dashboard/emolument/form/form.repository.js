@@ -11,6 +11,7 @@
 
 const pool = require("../../../../config/db");
 const config = require("../../../../config");
+const documentsRepo = require("../documents/documents.repository");
 
 const DB = () => process.env.DB_OFFICERS || config.databases.officers;
 
@@ -28,11 +29,19 @@ async function getSystemInfo() {
   return rows[0] || null;
 }
 
+// The year forms are filed under. Must match the year the scheduler treats
+// as current (newest Open/Reopen year — see archivePreviousCycleIfNeeded),
+// otherwise a submission is filed under the wrong year and gets reset.
+// The old query took an arbitrary row (DISTINCT … LIMIT 1, no ORDER BY).
 async function getProcessingYear(isTraining = false) {
   pool.useDatabase(DB());
   const where = isTraining ? `WHERE ship = 'All'` : "";
   const [rows] = await pool.query(
-    `SELECT DISTINCT processingyear FROM ef_control ${where} LIMIT 1`,
+    `SELECT processingyear FROM ef_control ${where}
+     ORDER BY (status IN ('Open', 'Reopen')) DESC,
+              processingyear DESC,
+              Id DESC
+     LIMIT 1`,
   );
   return rows[0]?.processingyear || null;
 }
@@ -284,18 +293,10 @@ async function loadAllowances(serviceNo) {
   return out;
 }
 
+// Photos keyed by doc_type — shared with the documents module, which knows
+// where they are stored.
 async function loadDocuments(serviceNo) {
-  pool.useDatabase(DB());
-  const [rows] = await pool.query(
-    `SELECT doc_type, url, cloudinary_id
-     FROM ef_documents WHERE service_no = ?`,
-    [serviceNo],
-  );
-  const out = {};
-  rows.forEach((r) => {
-    out[r.doc_type] = r;
-  });
-  return out;
+  return documentsRepo.getDocumentMap(serviceNo);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -628,13 +629,13 @@ async function saveAllowances(serviceNo, allowances, validAllowTypes) {
 // the whole transaction rolls back.
 // ─────────────────────────────────────────────────────────────
 
-async function submitAllTables(
+// Writes every form table from a request body, without touching Status.
+// Shared by submitAllTables (personnel submit) and the admin form-review
+// edit, so both persist the form with exactly the same SQL.
+async function saveAllTables(
   conn,
   serviceNo,
   body,
-  formNumber,
-  formYear,
-  legacyStatus,
   validLoanTypes,
   validAllowTypes,
 ) {
@@ -654,6 +655,19 @@ async function submitAllTables(
     body.allowances || {},
     validAllowTypes,
   );
+}
+
+async function submitAllTables(
+  conn,
+  serviceNo,
+  body,
+  formNumber,
+  formYear,
+  legacyStatus,
+  validLoanTypes,
+  validAllowTypes,
+) {
+  await saveAllTables(conn, serviceNo, body, validLoanTypes, validAllowTypes);
 
   // Mark as submitted — gate ensures this only fires once
   const [result] = await conn.query(
@@ -964,6 +978,7 @@ module.exports = {
   saveLoans,
   saveAllowances,
   submitForm,
+  saveAllTables,
   submitAllTables,
   initDraftForm,
   getShipCommandMatch,

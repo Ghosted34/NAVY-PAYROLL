@@ -1,8 +1,10 @@
 // routes/monthend.js
 const express = require("express");
 const router = express.Router();
+const { saveTaxStep } = require("../../services/helpers/monthendTaxHistory");
 const pool = require("../../config/db");
 const verifyToken = require("../../middware/authentication");
+const companySettings = require("../../controllers/helpers/companySettings");
 
 // ==================== GET CURRENT PAYROLL PERIOD & STATUS ====================
 router.get("/payroll-period", verifyToken, async (req, res) => {
@@ -154,6 +156,16 @@ router.post("/process-monthend", verifyToken, async (req, res) => {
 
       console.log("✅ Stored procedure completed successfully");
 
+      // Step 5b: Save this month's tax (PY02) to py_payhistory. The procedure
+      // does not copy tax, and it has committed its own work by now, so a
+      // failure here is reported as a warning instead of failing month-end.
+      const taxStep = await saveTaxStep(
+        connection,
+        currentPeriod.month,
+        currentPeriod.year,
+        "navy-monthend-tax-to-history.sql",
+      );
+
       // Step 6: Get processing statistics from py_performance_logs
       const [extractRecLog] = await connection.query(
         `SELECT records_processed
@@ -249,6 +261,9 @@ router.post("/process-monthend", verifyToken, async (req, res) => {
       // Step 10: Commit transaction
       await connection.commit();
 
+      // Company Profile shows the processing period: keep it in step.
+      await companySettings.syncProcessPeriod(nextYear, nextMonth);
+
       console.log("✅ Month-end processing completed successfully");
 
       res.json({
@@ -276,7 +291,9 @@ router.post("/process-monthend", verifyToken, async (req, res) => {
           timestamp: new Date().toISOString(),
           newStatus: 0,
           newStatusMessage: "Data Entry Open",
+          taxRowsAffected: taxStep.rows,
         },
+        warnings: taxStep.warning ? [taxStep.warning] : [],
       });
     } catch (procError) {
       // Rollback transaction on error
@@ -431,8 +448,11 @@ router.post("/process-yearend", verifyToken, async (req, res) => {
     console.log(`   User: ${userFullname}`);
 
     // Validate company
+    // The company profile lives in the master database (the one Company Profile edits),
+    // not in the payroll class database.
+    const profileDb = typeof pool.getMasterDb === "function" ? pool.getMasterDb() : currentDb;
     const [companyRows] = await pool.query(
-      `SELECT comp_code, comp_name FROM ${currentDb}.py_paysystem;`,
+      `SELECT comp_code, comp_name FROM ${profileDb}.py_paysystem ORDER BY Id LIMIT 1;`,
     );
 
     if (companyRows.length === 0) {
@@ -444,7 +464,12 @@ router.post("/process-yearend", verifyToken, async (req, res) => {
     }
 
     const companyName = companyRows[0].comp_name;
-    const isNavyCompany = companyName === "NAVY";
+    // Decided by comp_code, not comp_name: the name is free text on the
+    // Company Profile page. comp_code 'NAVY' is the same code the stored
+    // procedures branch on (py_calculate_pay / py_update_payrollfiles receive
+    // comp_code; sp_extractrec_optimized checks p_globalcoy = 'NAVY').
+    const companyCode = String(companyRows[0].comp_code || "").trim().toUpperCase();
+    const isNavyCompany = companyCode === "NAVY";
 
     // Step 1: Get current period from py_stdrate
     const [periodRows] = await pool.query(
@@ -528,12 +553,15 @@ router.post("/process-yearend", verifyToken, async (req, res) => {
         console.log(`✅ Updated ${employeesUpdated} employee records`);
       } else {
         console.log(
-          `ℹ️  Skipping emolumentform update (Company: ${companyName}, not NAVY)`,
+          `ℹ️  Skipping emolumentform update (Company code: ${companyCode || "none"}, not NAVY)`,
         );
       }
 
       // Step 7: Commit transaction
       await connection.commit();
+
+      // Year-end moved BT05 to January of the next year.
+      await companySettings.syncProcessPeriod(currentPeriod.year + 1, 1);
 
       console.log("✅ Year-end processing completed successfully");
 

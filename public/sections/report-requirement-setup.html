@@ -32,6 +32,10 @@
     <button id="showFormBtn" class="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700">+ Add New</button>
     <button id="generateReportBtn" class="bg-yellow-600 text-white px-4 py-2 rounded hover:bg-yellow-700">
       <i class="fas fa-file-alt mr-2"></i>Generate Report</button>
+    <button id="initialiseOneOffBtn" class="bg-red-600 text-white px-4 py-2 rounded hover:bg-red-700"
+      title="Clear the last one-off exercise (types, amounts by rank, calculated and entered amounts) before setting up a new one">
+      <i class="fas fa-eraser mr-2"></i>Initialise
+    </button>
   </div>
 
   <!-- Hidden Form -->
@@ -771,7 +775,7 @@
             left: 0;
             width: 100%;
             height: 100%;
-            background-image: url('photos/logo.png');
+            background-image: url('${((window.CompanyBranding && CompanyBranding.current()) || {}).logoUrl || 'photos/logo.png'}');
             background-size: auto 100%;
             background-repeat: no-repeat;
             background-position: center center;
@@ -872,7 +876,7 @@
               height: 100%;
               top: 0;
               left: 0;
-              background-image: url('photos/logo.png');
+              background-image: url('${((window.CompanyBranding && CompanyBranding.current()) || {}).logoUrl || 'photos/logo.png'}');
               background-size: auto 100%;
               background-repeat: no-repeat;
               background-position: center center;
@@ -885,8 +889,8 @@
       <body>
         <div class="header-wrapper">
             <div class="header">
-                <h1>Nigerian Navy (Naval Headquarters)</h1>
-                <h2>CENTRAL PAY OFFICE, 23 POINT ROAD APAPA</h2>
+                <h1>${((window.CompanyBranding && CompanyBranding.current()) || {}).name || 'Nigerian Navy (Naval Headquarters)'}</h1>
+                <h2>${((window.CompanyBranding && CompanyBranding.current()) || {}).address || 'CENTRAL PAY OFFICE, 23 POINT ROAD APAPA'}</h2>
             </div>
         </div>
 
@@ -950,6 +954,31 @@
       printWindow.print();
     };
   }
+
+  // Initialise: clear the last one-off exercise before setting up a new one
+  document.getElementById("initialiseOneOffBtn").addEventListener("click", async () => {
+    try {
+      const token = localStorage.getItem("token");
+      const headers = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
+      const statusRes = await auth.fetchWithAuth("/off/initialise/status", { headers });
+      const st = (await statusRes.json()).data || {};
+      let msg =
+        `Initialise clears ${st.types || 0} one-off type(s), ${st.ranks || 0} amount-by-rank line(s) ` +
+        `and ${st.calculated || 0} calculated or entered amount(s) for this class. History is kept.`;
+      if (st.calculated && !st.inHistory) {
+        msg += ` The calculated amounts for period ${st.period || ""} have NOT been copied to history yet.`;
+      }
+      if (!(await showConfirmModal(msg + " Continue?"))) return;
+      const res = await auth.fetchWithAuth("/off/initialise", { method: "POST", headers });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || data.message || "Initialise failed");
+      const c = data.cleared || {};
+      showSuccess(`Initialised: ${c.types || 0} type(s), ${c.ranks || 0} rank line(s) and ${c.calculated || 0} amount(s) cleared.`);
+      fetchOneOff();
+    } catch (error) {
+      showError(error.message || "Initialise failed");
+    }
+  });
 
   // Add event listener to generate report button
   document.getElementById('generateReportBtn').addEventListener('click', generateReport);

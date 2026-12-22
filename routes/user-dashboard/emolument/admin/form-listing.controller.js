@@ -3,7 +3,8 @@
 const path = require("path");
 const BaseReportController = require("../../../../controllers/Reports/reportsFallbackController");
 const adminRepo = require("./admin.repository");
-const { wantsExcel, sendExcelReport } = require("../report-excel.helper");
+const { wantsExcel, sendExcelReport, reportFilename } = require("../report-excel.helper");
+const exportFilename = require("../../../../controllers/helpers/exportFilename");
 
 const TEMPLATE_PATH = path.join(
   __dirname,
@@ -134,7 +135,7 @@ class FormListingController extends BaseReportController {
           emptyFilterSummary: viewModel.emptyFilterSummary,
           preparedBy,
           columns: [
-            { header: "S/N", key: "sn", width: 6, align: "center" },
+            { header: "S/N", key: "sn", width: 5, align: "center" },
             { header: "Full Name", key: "fullName", width: 34 },
             { header: "Svc No.", key: "serviceNumber", width: 16 },
             { header: "Rank", key: "rank", width: 12 },
@@ -160,11 +161,11 @@ class FormListingController extends BaseReportController {
         },
       );
 
-      const stamp = now.toISOString().slice(0, 10);
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-        "Content-Disposition",
-        `inline; filename=form-listing-${stamp}.pdf`,
+      exportFilename.setDownloadHeaders(
+        res,
+        await reportFilename("form-listing", viewModel.filterSummary, "pdf"),
+        undefined,
+        "inline",
       );
       return res.send(pdfBuffer);
     } catch (err) {

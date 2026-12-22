@@ -86,6 +86,8 @@ app.use(
     origin: corsOrigins,
     methods: ["GET", "POST", "PUT", "DELETE"],
     credentials: true,
+    // lets the browser read the export file name the server chose
+    exposedHeaders: ["Content-Disposition"],
   }),
 );
 
@@ -158,6 +160,8 @@ function attachSocketIO(server) {
 async function startServer() {
   await seamlessWrapper.initialize();
   // await emailService.startup();
+  // While a restore runs, keep people out of the databases it rewrites
+  require("./middware/maintenanceGate").mount(app);
   // Long PDF/Excel exports → background jobs (keeps them alive behind Cloudflare)
   require("./middware/asyncExport").mount(app);
   require("./routes")(app);

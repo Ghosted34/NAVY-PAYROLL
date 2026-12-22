@@ -4,6 +4,7 @@
 const jsreport = require("jsreport-core")();
 const chromiumPdfGenerator = require("../../lib/chromiumPdfGenerator");
 const pdfGate = require("../../lib/pdfGate");
+const { addPageNumbers } = require("../../lib/pdfPageNumbers");
 
 // Every PDF in the app is rendered by the ONE shared Chromium in
 // lib/chromiumPdfGenerator.js, at most PDF_MAX_CONCURRENT at a time
@@ -40,6 +41,25 @@ function runtimeHelpers(code) {
 const Handlebars = require("handlebars");
 const fs = require("fs");
 const path = require("path");
+const companySettings = require("../helpers/companySettings");
+
+// Every report template gets the Company Profile values (name, address, logo)
+// as {{@root.companyName}}, {{@root.companyAddress}}, {{{@root.logoDataUrl}}}.
+// Values the caller passes win, so a report can still override them.
+async function withCompany(templateData) {
+  let company = {};
+  try {
+    company = await companySettings.getTemplateFields();
+  } catch (e) {
+    console.error("Company profile unavailable for PDF:", e.message);
+  }
+  const data = { ...company, ...(templateData || {}) };
+  // A blank value from the caller must not blank the header.
+  for (const k of ["companyName", "companyAddress", "logoDataUrl"]) {
+    if (!data[k] && company[k]) data[k] = company[k];
+  }
+  return data;
+}
 
 class BaseReportController {
   constructor() {
@@ -229,6 +249,7 @@ class BaseReportController {
     }
 
     const templateContent = fs.readFileSync(templatePath, "utf8");
+    templateData = await withCompany(templateData);
 
     if (this.jsreportReady) {
       try {
@@ -255,7 +276,7 @@ class BaseReportController {
           options: pdfOptions.options || {},
         }), { priority: pdfOptions.priority || "low" });
         console.log("✅ PDF generated successfully with JSReport");
-        return result.content;
+        return addPageNumbers(result.content);
       } catch (jsreportError) {
         console.error(
           "⚠️  JSReport failed, switching to Chromium fallback:",
@@ -283,7 +304,7 @@ class BaseReportController {
     });
 
     console.log("✅ PDF generated successfully with Chromium fallback");
-    return pdfBuffer;
+    return addPageNumbers(pdfBuffer);
   }
 
   // ==========================================================================
@@ -301,7 +322,14 @@ class BaseReportController {
   // manages its own process pool differently.
   // ==========================================================================
 
-  async generateBatchedPDF(
+  // Batched PDF (payslips), page-numbered once after the batches are merged.
+  async generateBatchedPDF(templatePath, allData, batchSize, pdfOptions, extraTemplateData = {}) {
+    return addPageNumbers(
+      await this._generateBatchedPDFRaw(templatePath, allData, batchSize, pdfOptions, extraTemplateData),
+    );
+  }
+
+  async _generateBatchedPDFRaw(
     templatePath,
     allData,
     batchSize,
@@ -311,6 +339,8 @@ class BaseReportController {
     console.log(
       `📦 Starting batched PDF: ${allData.length} employees, batch ${batchSize}, pool ${require("../../lib/chromiumPdfGenerator").constructor.name || "ChromiumPDFGenerator"}`,
     );
+
+    extraTemplateData = await withCompany(extraTemplateData);
 
     // ── Split data into batches ───────────────────────────────────────────────
     const batches = [];
@@ -437,7 +467,7 @@ class BaseReportController {
         // Re-run remaining batches through Chromium by recursing
         // (rare edge case — jsreport crashed mid-run)
         const remaining = batches.slice(i).flatMap((b) => b);
-        const fallback = await this.generateBatchedPDF(
+        const fallback = await this._generateBatchedPDFRaw(
           templatePath,
           remaining,
           batches[0].length,

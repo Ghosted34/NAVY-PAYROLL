@@ -25,7 +25,51 @@ const fs = require("fs");
 const archiver = require("archiver");
 const pool = require("../../../config/db");
 const verifyToken = require("../../../middware/authentication");
+const { isSuperAdmin, refresh: refreshSuperAdmin } = require("../../../lib/superAdmin");
 const BaseReportController = require("../../../controllers/Reports/reportsFallbackController");
+const companySettings = require("../../../controllers/helpers/companySettings");
+const exportFilename = require("../../../controllers/helpers/exportFilename");
+
+// Who may search for and generate other personnel's payslips: a super admin
+// (lib/superAdmin.js), plus any payroll role that Role Permissions
+// lets see Reports > Payslips in the payroll dashboard. The payslip page asks
+// /access whether to show its Admin tab, so both agree.
+const PAYSLIP_MENU_KEYS = ["pay-slips"];
+
+async function isPayslipAdmin(req) {
+  const role = String(req.user_role || "").trim();
+  if (!role) return false; // personnel who are not payroll users
+  await refreshSuperAdmin();
+  if (isSuperAdmin(req)) return true;
+  try {
+    const db = "`" + String(pool.getMasterDb()).replace(/`/g, "``") + "`";
+    const [rows] = await pool.query(
+      `SELECT 1
+         FROM ${db}.roles r
+         JOIN ${db}.role_menu_permissions p ON p.role_id = r.id
+         JOIN ${db}.menu_items m ON m.id = p.menu_item_id
+        WHERE r.name = ? AND m.menu_key IN (?)
+        LIMIT 1`,
+      [role, PAYSLIP_MENU_KEYS],
+    );
+    return rows.length > 0;
+  } catch (err) {
+    console.error("❌ Payslip admin check failed:", err.message);
+    return false;
+  }
+}
+
+async function requirePayslipAdmin(req, res, next) {
+  if (await isPayslipAdmin(req)) return next();
+  return res
+    .status(403)
+    .json({ error: "You are not authorised to access other personnel payslips." });
+}
+
+// Whether to show the Admin tab on the payslip page
+router.get("/access", verifyToken, async (req, res) => {
+  res.json({ admin: await isPayslipAdmin(req) });
+});
 
 // ── Tuning ───────────────────────────────────────────────────
 const PDF_BATCH_SIZE = 50;
@@ -373,7 +417,7 @@ async function processClassGroup(
     // it will contaminate subsequent unrelated requests from the pool.
     if (switchedDb) {
       try {
-        await conn.query(`USE \`hicaddata\``);
+        await conn.query(`USE \`${pool.getMasterDb()}\``);
         conn.release();
       } catch (_) {
         // Reset failed — destroy so the dirty connection
@@ -392,7 +436,7 @@ async function processClassGroup(
 // POST /admin/payslip/generate
 // ============================================================
 
-router.post("/generate", verifyToken, async (req, res) => {
+router.post("/generate", verifyToken, requirePayslipAdmin, async (req, res) => {
   const { mode, employeeId, employeeIds, fromId, toId, year, month } = req.body;
 
   const inputYear = parseInt(year);
@@ -504,7 +548,18 @@ router.post("/generate", verifyToken, async (req, res) => {
 // POST /admin/payslip/pdf
 // ============================================================
 
-router.post("/pdf", verifyToken, async (req, res) => {
+// payslips_<class>[_SvcNo-<n>]_<month>.<ext>; one employee -> service number in the name.
+function payslipBatchFilename(req, entries, year, month, ext) {
+  const one = entries.length === 1 ? entries[0].data || {} : null;
+  return exportFilename.forRequest(req, {
+    report: "payslips",
+    filters: { SvcNo: one ? one.employee_id || one.numb : "" },
+    period: { year, month },
+    ext,
+  });
+}
+
+router.post("/pdf", verifyToken, requirePayslipAdmin, async (req, res) => {
   const { results, delivery = "merged", stamp = false } = req.body;
 
   if (!Array.isArray(results) || results.length === 0) {
@@ -520,15 +575,8 @@ router.post("/pdf", verifyToken, async (req, res) => {
     __dirname,
     "../../../templates/user-payslip.html",
   );
-  const logoPath = path.join(__dirname, "../../../public/photos/logo.png");
-
-  let logoDataUrl = "";
+  const logoDataUrl = (await companySettings.getProfile()).logo || "";
   let stampDataUrl = "";
-
-  if (fs.existsSync(logoPath)) {
-    const buf = fs.readFileSync(logoPath);
-    logoDataUrl = `data:image/png;base64,${buf.toString("base64")}`;
-  }
 
   //Only load stamp from disk if stamp is requested
   if (stamp) {
@@ -594,19 +642,18 @@ router.post("/pdf", verifyToken, async (req, res) => {
         sharedGlobals,
       );
 
-      const mergedName = `Payslips ${periodMonth} ${periodYear}.pdf`.trim();
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-        "Content-Disposition",
-        `attachment; filename="${mergedName}"`,
+      exportFilename.setDownloadHeaders(
+        res,
+        await payslipBatchFilename(req, validEntries, periodYear, periodMonth, "pdf"),
       );
       return res.send(mergedBuffer);
     }
 
     if (delivery === "zip") {
-      const zipName = `Payslips ${firstEmp.payroll_month || periodMonth} ${firstEmp.payroll_year || periodYear}.zip`;
-      res.setHeader("Content-Type", "application/zip");
-      res.setHeader("Content-Disposition", `attachment; filename="${zipName}"`);
+      exportFilename.setDownloadHeaders(
+        res,
+        await payslipBatchFilename(req, validEntries, periodYear, periodMonth, "zip"),
+      );
 
       const archive = archiver("zip", { zlib: { level: 6 } });
       archive.on("error", (err) => {
@@ -658,7 +705,7 @@ function looksLikeId(q) {
   );
 }
 
-router.get("/search", verifyToken, async (req, res) => {
+router.get("/search", verifyToken, requirePayslipAdmin, async (req, res) => {
   const { q, max } = req.query;
 
   if (!q || String(q).trim().length < 2) {

@@ -1,14 +1,18 @@
 const pool = require("../../config/db");
 const ExcelJS = require("exceljs");
 const PDFDocument = require("pdfkit");
+const companySettings = require("../helpers/companySettings");
+const exportFilename = require("../helpers/exportFilename");
 
 // ============================================
 // CONFIGURATION
 // ============================================
 const CONFIG = {
+  // Filled from the Company Profile (py_paysystem) at export time
+  // (see generateExcelReport); these are only the first-use fallbacks.
   company: {
-    name: "Nigerian Navy (Naval Headquarters)",
-    address: "CENTRAL PAY OFFICE, 23 POINT ROAD APAPA",
+    name: companySettings.DEFAULT_NAME,
+    address: companySettings.DEFAULT_ADDRESS,
     //phone: '+234 XXX XXX XXXX',
     //email: 'hr@company.com'
   },
@@ -92,6 +96,10 @@ exports.exportReport = async (req, res) => {
 // ============================================
 async function generateExcelReport(req, res, reportType, period) {
   try {
+    const profile = await companySettings.getProfile();
+    CONFIG.company.name = profile.name;
+    CONFIG.company.address = profile.address;
+
     const workbook = new ExcelJS.Workbook();
     workbook.creator = "Payroll System";
     workbook.created = new Date();
@@ -128,14 +136,12 @@ async function generateExcelReport(req, res, reportType, period) {
         throw new Error("Invalid report type");
     }
 
-    res.setHeader(
-      "Content-Type",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    );
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename=${reportType}_report_${period.year}_${period.month}.xlsx`,
-    );
+    const filename = await exportFilename.forRequest(req, {
+      report: `${reportType}_report`,
+      period: { year: period.year, month: period.month },
+      ext: "xlsx",
+    });
+    exportFilename.setDownloadHeaders(res, filename);
 
     await workbook.xlsx.write(res);
     res.end();
@@ -273,7 +279,7 @@ async function createAllowancesExcel(workbook, period) {
   });
 
   const columns = [
-    { header: "S/N", key: "sn", width: 6, align: "center" },
+    { header: "S/N", key: "sn", width: 5, align: "center" },
     { header: "Code", key: "his_type", width: 10 },
     { header: "Allowance Name", key: "allowance_name", width: 30 },
     { header: "Employees", key: "employee_count", width: 12, align: "center" },
@@ -361,7 +367,7 @@ async function createBankExcel(workbook, period) {
   });
 
   const columns = [
-    { header: "S/N", key: "sn", width: 6, align: "center" },
+    { header: "S/N", key: "sn", width: 5, align: "center" },
     { header: "Svc No.", key: "employee_id", width: 12 },
     { header: "Full Name", key: "full_name", width: 30 },
     { header: "Bank Code", key: "bankcode", width: 12 },
@@ -433,7 +439,7 @@ async function createDeductionsExcel(workbook, period) {
   });
 
   const columns = [
-    { header: "S/N", key: "sn", width: 6, align: "center" },
+    { header: "S/N", key: "sn", width: 5, align: "center" },
     { header: "Code", key: "his_type", width: 10 },
     { header: "Deduction Name", key: "deduction_name", width: 30 },
     { header: "Employees", key: "employee_count", width: 12, align: "center" },
@@ -522,7 +528,7 @@ async function createTaxExcel(workbook, period) {
   });
 
   const columns = [
-    { header: "S/N", key: "sn", width: 6, align: "center" },
+    { header: "S/N", key: "sn", width: 5, align: "center" },
     { header: "Emp ID", key: "employee_id", width: 10 },
     { header: "Full Name", key: "full_name", width: 28 },
     { header: "Grade", key: "gradelevel", width: 10, align: "center" },
@@ -623,7 +629,7 @@ async function createDepartmentExcel(workbook, period) {
   );
 
   const columns = [
-    { header: "S/N", key: "sn", width: 6, align: "center" },
+    { header: "S/N", key: "sn", width: 5, align: "center" },
     { header: "Department/Location", key: "department", width: 25 },
     { header: "Employees", key: "employee_count", width: 12, align: "center" },
     {
@@ -721,7 +727,7 @@ async function createGradeExcel(workbook, period) {
   });
 
   const columns = [
-    { header: "S/N", key: "sn", width: 6, align: "center" },
+    { header: "S/N", key: "sn", width: 5, align: "center" },
     { header: "Grade Level", key: "grade", width: 12 },
     { header: "Grade Type", key: "gradetype", width: 15 },
     { header: "Employees", key: "employee_count", width: 12, align: "center" },

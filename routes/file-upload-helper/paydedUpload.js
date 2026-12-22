@@ -9,6 +9,8 @@ const fs = require("fs");
 const path = require("path");
 const pool = require("../../config/db"); // mysql2 pool
 const verifyToken = require("../../middware/authentication");
+const companySettings = require("../../controllers/helpers/companySettings");
+const exportFilename = require("../../controllers/helpers/exportFilename");
 const {
   parseCSVFile,
   deduplicate,
@@ -462,7 +464,8 @@ router.get("/batch-template", verifyToken, async (req, res) => {
     // Add main header - Row 1
     worksheet.mergeCells("A1:F1");
     const mainHeader = worksheet.getCell("A1");
-    mainHeader.value = "Nigerian Navy (Naval Headquarters)";
+    const company = await companySettings.getProfile();
+    mainHeader.value = company.name;
     mainHeader.font = {
       name: "Arial",
       size: 13,
@@ -483,7 +486,7 @@ router.get("/batch-template", verifyToken, async (req, res) => {
     // Add sub header - Row 2
     worksheet.mergeCells("A2:F2");
     const subHeader = worksheet.getCell("A2");
-    subHeader.value = "CENTRAL PAY OFFICE, 23 POINT ROAD, APAPA";
+    subHeader.value = company.address;
     subHeader.font = {
       name: "Arial",
       size: 11,
@@ -568,19 +571,24 @@ router.get("/batch-template", verifyToken, async (req, res) => {
     });
     dataRow.height = 22;
 
-    // Add a few more empty rows with borders
-    for (let rowNum = 6; rowNum <= 10; rowNum++) {
+    // Rows under the sample: a light grid on the first 50 rows, and the same
+    // font, alignment and formats on the first 1000 (as in the Variation template).
+    const gridBorder = {
+      top: { style: "thin", color: { argb: "FFD3D3D3" } },
+      left: { style: "thin", color: { argb: "FFD3D3D3" } },
+      bottom: { style: "thin", color: { argb: "FFD3D3D3" } },
+      right: { style: "thin", color: { argb: "FFD3D3D3" } },
+    };
+    for (let rowNum = 6; rowNum <= 1004; rowNum++) {
       const emptyRow = worksheet.getRow(rowNum);
       headers.forEach((_, index) => {
         const cell = emptyRow.getCell(index + 1);
-        cell.border = {
-          top: { style: "thin", color: { argb: "FFD3D3D3" } },
-          left: { style: "thin", color: { argb: "FFD3D3D3" } },
-          bottom: { style: "thin", color: { argb: "FFD3D3D3" } },
-          right: { style: "thin", color: { argb: "FFD3D3D3" } },
-        };
+        cell.font = { name: "Arial", size: 10 };
+        cell.alignment = { horizontal: "center", vertical: "middle" };
+        if (rowNum <= 55) cell.border = gridBorder;
       });
-      emptyRow.height = 22;
+      emptyRow.getCell(1).numFmt = "@"; // keep leading zeros in service numbers
+      if (rowNum <= 55) emptyRow.height = 22;
     }
 
     // Set column widths
@@ -647,13 +655,9 @@ router.get("/batch-template", verifyToken, async (req, res) => {
     const buffer = await workbook.xlsx.writeBuffer();
 
     // Send file
-    res.setHeader(
-      "Content-Disposition",
-      "attachment; filename=payment-deductions_template.xlsx",
-    );
-    res.setHeader(
-      "Content-Type",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    exportFilename.setDownloadHeaders(
+      res,
+      exportFilename.build({ report: "payment_deductions_template", ext: "xlsx" }),
     );
     res.send(buffer);
   } catch (error) {
