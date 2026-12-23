@@ -3,6 +3,7 @@ const router = express.Router();
 const pool = require("../../../config/db");
 const verifyToken = require("../../../middware/authentication");
 const multer = require("multer");
+const fileSniff = require("../../../lib/fileSniff");
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
@@ -123,6 +124,12 @@ router.post("/upload", verifyToken, upload.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No file received" });
 
   const filePath = req.file.path;
+
+  // Check the real file content, not the name or the browser-reported type.
+  if (!(await fileSniff.validateUpload(filePath, fileSniff.MAIL_KINDS))) {
+    fs.unlink(filePath, () => {});
+    return res.status(400).json({ error: "File content does not match an allowed type." });
+  }
 
   try {
     const [[user]] = await pool.query(

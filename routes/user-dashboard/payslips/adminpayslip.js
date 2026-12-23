@@ -25,38 +25,21 @@ const fs = require("fs");
 const archiver = require("archiver");
 const pool = require("../../../config/db");
 const verifyToken = require("../../../middware/authentication");
-const { isSuperAdmin, refresh: refreshSuperAdmin } = require("../../../lib/superAdmin");
+const store = require("../../../lib/access/store");
+const mfa = require("../../../lib/mfa");
 const BaseReportController = require("../../../controllers/Reports/reportsFallbackController");
 const companySettings = require("../../../controllers/helpers/companySettings");
 const exportFilename = require("../../../controllers/helpers/exportFilename");
 
-// Who may search for and generate other personnel's payslips: a super admin
-// (lib/superAdmin.js), plus any payroll role that Role Permissions
+// Who may search for and generate other personnel's payslips: any payroll role that Role Permissions
 // lets see Reports > Payslips in the payroll dashboard. The payslip page asks
 // /access whether to show its Admin tab, so both agree.
 const PAYSLIP_MENU_KEYS = ["pay-slips"];
 
 async function isPayslipAdmin(req) {
-  const role = String(req.user_role || "").trim();
-  if (!role) return false; // personnel who are not payroll users
-  await refreshSuperAdmin();
-  if (isSuperAdmin(req)) return true;
-  try {
-    const db = "`" + String(pool.getMasterDb()).replace(/`/g, "``") + "`";
-    const [rows] = await pool.query(
-      `SELECT 1
-         FROM ${db}.roles r
-         JOIN ${db}.role_menu_permissions p ON p.role_id = r.id
-         JOIN ${db}.menu_items m ON m.id = p.menu_item_id
-        WHERE r.name = ? AND m.menu_key IN (?)
-        LIMIT 1`,
-      [role, PAYSLIP_MENU_KEYS],
-    );
-    return rows.length > 0;
-  } catch (err) {
-    console.error("❌ Payslip admin check failed:", err.message);
-    return false;
-  }
+  const access = await store.load(req.user_id);
+  if (!PAYSLIP_MENU_KEYS.some((m) => store.can(access, m, "view"))) return false;
+  return mfa.satisfied(req.token_payload, access.mfa);
 }
 
 async function requirePayslipAdmin(req, res, next) {

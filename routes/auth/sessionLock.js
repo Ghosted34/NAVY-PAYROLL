@@ -21,6 +21,7 @@ const router = express.Router();
 const pool = require("../../config/db");
 const config = require("../../config");
 const sessionLock = require("../../lib/sessionLock");
+const passwordSessions = require("../../lib/passwordSessions");
 const { detectFormat, verifyHashed } = require("../../utils/legacyPassword");
 
 const SECRET = config.jwt.secret;
@@ -95,6 +96,10 @@ router.post("/unlock", async (req, res) => {
   }
 
   try {
+    if (await passwordSessions.isRevoked(decoded)) {
+      return ended(res, "Your password was changed, so this session has ended. Please sign in again.");
+    }
+
     // Still the live login? Signing in elsewhere replaces users.token.
     if (isStoredLogin(decoded)) {
       pool.useDatabase(decoded.created_in);

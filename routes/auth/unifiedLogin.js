@@ -15,6 +15,11 @@
  *   POST /auth/change-password        ← updates hr_employees + users (sync)
  *   POST /auth/verify-identity ← replaces /users/pre-login/verify-identity
  *   POST /auth/reset-password  ← replaces /users/pre-login/reset-password
+ *   POST /auth/set-password    ← same handler as reset-password
+ *
+ * Setting a password needs the one-time reset_code given out when the OTP,
+ * reset link or identity check succeeds (lib/passwordReset.js), and signs the
+ * user out everywhere (lib/passwordSessions.js). Limits: middware/authLimits.js.
  *
  * What stays in /users:
  *   POST /login            — payroll full login (class selection)
@@ -56,6 +61,13 @@ const EmailProvider = require("../../providers/email");
 const TermiiEmailProvider = require("../../providers/email.api");
 const { applyReplacements } = require("../../utils/email_helper");
 const companySettings = require("../../controllers/helpers/companySettings");
+const sessionLock = require("../../lib/sessionLock");
+const passwordSessions = require("../../lib/passwordSessions");
+const passwordReset = require("../../lib/passwordReset");
+const limits = require("../../middware/authLimits");
+const mfa = require("../../lib/mfa");
+const pageCookie = require("../../lib/pageCookie");
+const { text, serviceNumber } = passwordReset;
 const {
   detectFormat,
   hashPassword,
@@ -67,6 +79,11 @@ const SECRET = config.jwt.secret;
 const OFFICERS_DB = () => process.env.DB_OFFICERS || config.databases.officers;
 
 if (!SECRET) throw new Error("JWT_SECRET not set");
+
+// Fixed hash so that an unknown service number costs the same time to reject
+// as a real one — prevents timing-based account enumeration.
+const DUMMY_HASH = argon.hash(crypto.randomBytes(16).toString("hex"));
+const INVALID_LOGIN = "Invalid Service Number or password";
 
 function generateOtp() {
   return crypto.randomInt(0, 1_000_000).toString().padStart(6, "0");
@@ -80,11 +97,12 @@ function generateOtp() {
 // Returns capabilities so frontend can render the correct dashboard.
 // Payroll admins additionally call POST /api/users/login for class.
 // ─────────────────────────────────────────────────────────────
-router.post("/pre-login", async (req, res) => {
-  const user_id = (req.body.user_id || "").trim();
-  const password = (req.body.password || "").trim();
+router.post("/pre-login", limits.login, async (req, res) => {
+  const user_id = text(req.body?.user_id);
+  const password = text(req.body?.password);
 
-  if (!user_id || !password) {
+  // serviceNumber(): refuse spellings the per-service-number limit cannot see
+  if (!serviceNumber(user_id) || !password) {
     return res
       .status(400)
       .json({ error: "Service Number and password are required" });
@@ -98,7 +116,7 @@ router.post("/pre-login", async (req, res) => {
       `SELECT
          Empl_ID, Surname, OtherName, Title,
          email, gsm_number, payrollclass,
-         password, force_change, exittype
+         password, force_change, exittype, DateLeft
        FROM hr_employees
        WHERE Empl_ID = ?
        LIMIT 1`,
@@ -106,14 +124,14 @@ router.post("/pre-login", async (req, res) => {
     );
 
     if (!empRows.length) {
-      return res
-        .status(401)
-        .json({ error: "Invalid Service Number or password" });
+      // Same cost and wording as a wrong password.
+      await argon.verify(await DUMMY_HASH, password).catch(() => {});
+      return res.status(401).json({ error: INVALID_LOGIN });
     }
 
     const emp = empRows[0];
 
-    if (emp.exittype && emp.exittype.trim() !== "") {
+    if (passwordReset.hasLeft(emp)) {
       return res
         .status(403)
         .json({ error: "Account deactivated. Contact administrator." });
@@ -126,9 +144,8 @@ router.post("/pre-login", async (req, res) => {
     }
 
     if (!emp.password) {
-      return res
-        .status(401)
-        .json({ error: "Invalid Service Number or password" });
+      await argon.verify(await DUMMY_HASH, password).catch(() => {});
+      return res.status(401).json({ error: INVALID_LOGIN });
     }
 
     // ── Detect how the migrated password is stored ───────────
@@ -163,15 +180,11 @@ router.post("/pre-login", async (req, res) => {
       needsRehash = result.needsRehash;
     } catch (err) {
       console.error(`[pre-login] ${user_id}: verify threw:`, err);
-      return res
-        .status(401)
-        .json({ error: "Invalid Service Number or Password" });
+      return res.status(401).json({ error: INVALID_LOGIN });
     }
 
     if (!passwordValid) {
-      return res
-        .status(401)
-        .json({ error: "Invalid Service Number or Password" });
+      return res.status(401).json({ error: INVALID_LOGIN });
     }
 
     // ── Verify-and-rehash: upgrade a verified legacy (md5/PBKDF2) hash to
@@ -180,7 +193,8 @@ router.post("/pre-login", async (req, res) => {
       try {
         const upgraded = await hashPassword(password);
         await pool.query(
-          "UPDATE hr_employees SET password = ?, password_changed_at = NOW() WHERE Empl_ID = ?",
+          // password_changed_at stays: same password, so no one is signed out
+          "UPDATE hr_employees SET password = ? WHERE Empl_ID = ?",
           [upgraded, user_id],
         );
       } catch (err) {
@@ -250,11 +264,21 @@ router.post("/pre-login", async (req, res) => {
       available_classes = cRows;
     }
 
+    pageCookie.setFrom(req, res, tokenPayload, 8 * 3600);
+    // Administrators finish at /auth/mfa before any administrator route opens.
+    // If that cannot be read, staff still sign in: administrator routes check
+    // it again for themselves and stay shut.
+    const mfaRequired = await mfa.required(user_id).catch((e) => {
+      console.error("⛔ 2FA check failed (has the Phase 2 migration run?):", e.message);
+      return 0;
+    });
+
     console.log(`✅ Pre-login: ${user_id} (${userType})`);
 
     return res.json({
       message: "✅ Pre-login successful",
       token,
+      mfa_required: mfaRequired > 0,
       user: {
         user_id,
         full_name,
@@ -287,6 +311,7 @@ router.get("/me/display-name", verifyToken, async (req, res) => {
 });
 
 router.post("/logout", async (req, res) => {
+  pageCookie.clear(res);
   const bearerHeader = req.headers["authorization"];
   const token = bearerHeader?.startsWith("Bearer ")
     ? bearerHeader.split(" ")[1]
@@ -333,12 +358,14 @@ router.post("/change-password", async (req, res) => {
     return res.status(401).json({ error: "Invalid or expired token" });
   }
 
-  const { old_password, new_password } = req.body;
+  const { old_password, new_password } = req.body || {};
 
   if (!old_password || !new_password)
     return res
       .status(400)
       .json({ error: "old_password and new_password are required" });
+  if (typeof old_password !== "string" || typeof new_password !== "string")
+    return res.status(400).json({ error: "Passwords must be text" });
   if (new_password.length < 6)
     return res
       .status(400)
@@ -348,7 +375,17 @@ router.post("/change-password", async (req, res) => {
       .status(400)
       .json({ error: "New password must differ from current password" });
 
+  // Wrong passwords count together with those on the lock screen.
+  if (sessionLock.retryAfterMs(decoded.user_id) > 0)
+    return res.status(429).json({
+      error: "Too many wrong passwords. Try again in a few minutes.",
+      reason: "rate_limited",
+    });
+
   try {
+    if (await passwordSessions.isRevoked(decoded))
+      return res.status(401).json({ error: "Invalid or expired token" });
+
     pool.useDatabase(OFFICERS_DB());
 
     const [rows] = await pool.query(
@@ -357,19 +394,26 @@ router.post("/change-password", async (req, res) => {
     );
 
     if (!rows.length || !(await argon.verify(rows[0].password, old_password))) {
+      sessionLock.recordFail(decoded.user_id);
       return res.status(401).json({ error: "Current password is incorrect" });
     }
+    sessionLock.clearFails(decoded.user_id);
 
     const newPwdhash = await argon.hash(new_password);
+    const changed = passwordSessions.nowSeconds();
 
     await pool.query(
       `UPDATE hr_employees
-       SET password = ?, force_change = 0, password_changed_at = NOW()
+       SET password = ?, force_change = 0, password_changed_at = FROM_UNIXTIME(?),
+           reset_hash = NULL, reset_expires_at = NULL, token = NULL
        WHERE Empl_ID = ?`,
-      [newPwdhash, decoded.user_id],
+      [newPwdhash, changed, decoded.user_id],
     );
+    passwordSessions.passwordChanged(decoded.user_id, changed);
 
-    return res.json({ message: "Password changed successfully" });
+    return res.json({
+      message: "Password changed successfully. Please sign in again.",
+    });
   } catch (err) {
     console.error("❌ Change password error:", err);
     return res.status(500).json({ error: "Server error" });
@@ -381,77 +425,15 @@ router.post("/change-password", async (req, res) => {
 // Replaces: POST /users/pre-login/verify-identity
 // No class required — checks hr_employees directly.
 // ─────────────────────────────────────────────────────────────
-router.post("/verify-identity", async (req, res) => {
-  const { user_id, ac_number } = req.body;
-
-  if (!user_id || !ac_number) {
-    return res
-      .status(400)
-      .json({ error: "Service Number and Account Number are required" });
-  }
-
-  try {
-    pool.useDatabase(OFFICERS_DB());
-
-    const [rows] = await pool.query(
-      `SELECT Empl_ID, Surname, OtherName, Title, exittype, BankACNumber,
-        force_change, password 
-       FROM hr_employees WHERE Empl_ID = ? AND BankACNumber = ? LIMIT 1`,
-      [user_id, ac_number],
-    );
-
-    if (!rows.length) {
-      return res
-        .status(404)
-        .json({ error: "User not found. Please check your Service Number." });
-    }
-
-    const emp = rows[0];
-
-    if (emp.exittype && emp.exittype.trim() !== "") {
-      return res
-        .status(403)
-        .json({ error: "Account deactivated. Contact administrator." });
-    }
-
-    // const storedName = [emp.Title, emp.Surname, emp.OtherName]
-    //   .filter(Boolean)
-    //   .map((s) => s.trim())
-    //   .join(" ")
-    //   .toLowerCase();
-    // const inputName = full_name.trim().toLowerCase();
-
-    // // Accept full title+name match OR surname+othername match
-    // const nameOk =
-    //   storedName === inputName ||
-    //   `${emp.Surname} ${emp.OtherName}`.trim().toLowerCase() === inputName ||
-    //   emp.Surname?.trim().toLowerCase() === inputName;
-
-    // if (!nameOk) {
-    //   return res.status(401).json({
-    //     error:
-    //       "Identity verification failed. Incorrect: Full Name. Please check and try again.",
-    //   });
-    // }
-
-    if (
-      emp.force_change === 0 ||
-      (emp.password && emp.password.trim() !== "")
-    ) {
-      return res.status(400).json({
-        error:
-          "password has been set. if you forgot your password, use the forgot password link",
-      });
-    }
-
-    return res.json({
-      message: "Identity verified successfully",
-      user: { user_id: emp.Empl_ID },
-    });
-  } catch (err) {
-    console.error("❌ Forgot verify-identity error:", err);
-    return res.status(500).json({ error: "Server error" });
-  }
+router.post("/verify-identity", (req, res) => {
+  // First-time setup now uses a one-time code sent to the registered email
+  // (POST /forgot-password-otp), not the bank account number, which is printed
+  // on payslips.
+  return res.status(400).json({
+    reason: "use_email",
+    error:
+      "First-time setup now uses your registered email. Choose 'First Time?' and enter your Service Number and email to receive a code.",
+  });
 });
 
 // ─────────────────────────────────────────────────────────────
@@ -459,8 +441,9 @@ router.post("/verify-identity", async (req, res) => {
 // Replaces: POST /users/pre-login/forgot-password
 // Resets in hr_employees, syncs to users if payroll user.
 // ─────────────────────────────────────────────────────────────
-router.post("/forgot-password", async (req, res) => {
-  const { user_id, email } = req.body;
+router.post("/forgot-password", limits.forgotPassword, async (req, res) => {
+  const user_id = serviceNumber(req.body?.user_id);
+  const email = text(req.body?.email);
 
   if (!user_id || !email) {
     return res.status(400).json({ error: "All fields are required" });
@@ -476,13 +459,13 @@ router.post("/forgot-password", async (req, res) => {
     pool.useDatabase(OFFICERS_DB());
 
     const [rows] = await pool.query(
-      `SELECT Empl_ID, email, exittype
+      `SELECT Empl_ID, email, exittype, DateLeft
        FROM hr_employees WHERE Empl_ID = ? AND email = ? LIMIT 1`,
       [user_id, email],
     );
 
     // No match, OR account deactivated — identical response either way.
-    if (!rows.length || (rows[0].exittype && rows[0].exittype.trim() !== "")) {
+    if (!rows.length || passwordReset.hasLeft(rows[0])) {
       console.warn(`[forgot-password] no match or inactive: ${user_id}`);
       return res.json(genericRes);
     }
@@ -491,11 +474,8 @@ router.post("/forgot-password", async (req, res) => {
 
     // Generate token + hash
     const rawToken = crypto.randomBytes(32).toString("hex");
-    const tokenHash = crypto
-      .createHash("sha256")
-      .update(rawToken)
-      .digest("hex");
-    const expiresAt = new Date(Date.now() + 30 * 60 * 1000); // 30 min
+    const tokenHash = passwordReset.linkHash(rawToken);
+    const expiresAt = passwordReset.inMinutes(passwordReset.OTP_MINUTES);
 
     // Persist — overwrites any prior pending token for this user
     await pool.query(
@@ -541,8 +521,9 @@ router.post("/forgot-password", async (req, res) => {
 // Resets in hr_employees, syncs to users if payroll user.
 // Sends OTP instead of Magic Link
 // ─────────────────────────────────────────────────────────────
-router.post("/forgot-password-otp", async (req, res) => {
-  const { user_id, email } = req.body;
+router.post("/forgot-password-otp", limits.forgotPassword, async (req, res) => {
+  const user_id = serviceNumber(req.body?.user_id);
+  const email = text(req.body?.email);
 
   if (!user_id || !email) {
     return res.status(400).json({ error: "All fields are required" });
@@ -558,13 +539,13 @@ router.post("/forgot-password-otp", async (req, res) => {
     pool.useDatabase(OFFICERS_DB());
 
     const [rows] = await pool.query(
-      `SELECT Empl_ID, email, exittype
+      `SELECT Empl_ID, email, exittype, DateLeft
        FROM hr_employees WHERE Empl_ID = ? AND email = ? LIMIT 1`,
       [user_id, email],
     );
 
     // No match, OR account deactivated — identical response either way.
-    if (!rows.length || (rows[0].exittype && rows[0].exittype.trim() !== "")) {
+    if (!rows.length || passwordReset.hasLeft(rows[0])) {
       console.warn(`[forgot-password] no match or inactive: ${user_id}`);
       return res.json(genericRes);
     }
@@ -573,11 +554,8 @@ router.post("/forgot-password-otp", async (req, res) => {
 
     // Generate token + hash
     const rawToken = generateOtp();
-    const tokenHash = crypto
-      .createHash("sha256")
-      .update(`${user_id}:${rawToken}`)
-      .digest("hex");
-    const expiresAt = new Date(Date.now() + 30 * 60 * 1000); // 30 min
+    const tokenHash = passwordReset.otpHash(emp.Empl_ID, rawToken);
+    const expiresAt = passwordReset.inMinutes(passwordReset.OTP_MINUTES);
 
     // Persist — overwrites any prior pending token for this user
     await pool.query(
@@ -586,6 +564,8 @@ router.post("/forgot-password-otp", async (req, res) => {
        WHERE Empl_ID = ?`,
       [tokenHash, expiresAt, emp.Empl_ID],
     );
+
+    passwordReset.clearOtpAttempts(emp.Empl_ID); // 5 tries for the new code
 
     // // Build email
     // const RESET_URL = `${process.env.BASE_URL}/reset-password.html`;
@@ -623,168 +603,125 @@ router.post("/forgot-password-otp", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// GET /auth/verify-reset-token?token=...
-// Called by the frontend reset page on load to check validity BEFORE
-// showing the new-password form.
+// Each failure carries `reason` (missing | invalid | expired | locked |
+// rate_limited | server_error) for the pages to word.
 // ---------------------------------------------------------------------------
-router.get("/verify-reset-token", async (req, res) => {
-  const { token } = req.query;
+const notValid = (res, reason, extra = {}, status = 400) =>
+  res.status(status).json({ valid: false, reason, error: reason, ...extra });
 
-  if (!token) {
-    return res.status(400).json({ valid: false, reason: "missing" });
-  }
+const isInactive = (emp) => passwordReset.hasLeft(emp);
+
+// ---------------------------------------------------------------------------
+// POST /auth/verify-reset-token  { token }
+// The reset page exchanges the token in the e-mailed link for a reset_code.
+// POST, not GET, so the token is not written to the request log.
+// ---------------------------------------------------------------------------
+router.post("/verify-reset-token", limits.checkOtp, async (req, res) => {
+  const token = text(req.body?.token);
+  if (!token) return notValid(res, "missing");
 
   try {
     pool.useDatabase(OFFICERS_DB());
 
-    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-
+    const tokenHash = passwordReset.linkHash(token);
     const [rows] = await pool.query(
-      `SELECT Empl_ID, reset_expires_at
+      `SELECT Empl_ID, exittype, reset_expires_at, DateLeft
        FROM hr_employees WHERE reset_hash = ? LIMIT 1`,
       [tokenHash],
     );
 
-    if (!rows.length) {
-      return res.status(400).json({ valid: false, reason: "invalid" });
-    }
-
     const emp = rows[0];
+    if (!emp || isInactive(emp)) return notValid(res, "invalid");
+    if (passwordReset.expired(emp)) return notValid(res, "expired");
 
-    if (new Date(emp.reset_expires_at) < new Date()) {
-      return res.status(400).json({ valid: false, reason: "expired" });
-    }
-
-    return res.json({ valid: true });
+    const code = await passwordReset.issueCode(emp.Empl_ID, tokenHash);
+    if (!code) return notValid(res, "invalid");
+    return res.json({ valid: true, user_id: emp.Empl_ID, ...code });
   } catch (err) {
     console.error("❌ verify-reset-token error:", err);
-    return res.status(500).json({ valid: false, reason: "server_error" });
+    return notValid(res, "server_error", {}, 500);
   }
 });
 
 // ---------------------------------------------------------------------------
-// GET /auth/verify-reset-otp?token=...
-// Called by the frontend otp page on load to check validity BEFORE REDIRECTING
-// showing the new-password form.
+// PATCH /auth/verify-reset-otp  { user_id, otp }
+// Exchanges the e-mailed 6-digit code for a reset_code. After 5 wrong tries
+// the OTP is cancelled and a new one must be requested.
 // ---------------------------------------------------------------------------
-router.patch("/verify-reset-otp", async (req, res) => {
-  const { user_id, otp } = req.body || {};
+router.patch("/verify-reset-otp", limits.checkOtp, async (req, res) => {
+  const user_id = serviceNumber(req.body?.user_id);
+  const otp = text(req.body?.otp);
+  if (!otp || !user_id) return notValid(res, "missing");
 
-  if (!otp || !user_id) {
-    return res.status(400).json({ valid: false, reason: "missing" });
-  }
-
-  try {
-    pool.useDatabase(OFFICERS_DB());
-
-    const tokenHash = crypto
-      .createHash("sha256")
-      .update(`${user_id}:${otp}`)
-      .digest("hex");
-
-    const [rows] = await pool.query(
-      `SELECT Empl_ID, reset_expires_at
-       FROM hr_employees WHERE reset_hash = ? LIMIT 1`,
-      [tokenHash],
-    );
-
-    if (!rows.length) {
-      return res.status(400).json({ valid: false, reason: "invalid" });
-    }
-
-    const emp = rows[0];
-
-    if (new Date(emp.reset_expires_at) < new Date()) {
-      return res.status(400).json({ valid: false, reason: "expired" });
-    }
-
-    return res.json({ valid: true });
-  } catch (err) {
-    console.error("❌ verify-reset-token error:", err);
-    return res.status(500).json({ valid: false, reason: "server_error" });
-  }
-});
-
-// ─────────────────────────────────────────────────────────────
-// POST /auth/forgot/reset-password
-// Replaces: POST /users/pre-login/reset-password
-// Resets in hr_employees, syncs to users if payroll user.
-// ─────────────────────────────────────────────────────────────
-router.post("/reset-password", async (req, res) => {
-  const { token, new_password } = req.body;
-
-  if (!token || !new_password) {
-    return res
-      .status(400)
-      .json({ error: "Token and new password are required" });
-  }
-
-  if (new_password.length < 6) {
-    return res
-      .status(400)
-      .json({ error: "Password must be at least 6 characters" });
-  }
+  // Same answers whether or not the service number exists or has an OTP.
+  const attempts_left = passwordReset.takeOtpAttempt(user_id);
+  if (attempts_left < 0) return notValid(res, "locked");
 
   try {
     pool.useDatabase(OFFICERS_DB());
 
-    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-
     const [rows] = await pool.query(
-      `SELECT Empl_ID, Surname, OtherName, Title, exittype, reset_expires_at
-       FROM hr_employees WHERE reset_hash = ? LIMIT 1`,
-      [tokenHash],
+      `SELECT Empl_ID, exittype, reset_hash, reset_expires_at, DateLeft
+       FROM hr_employees WHERE Empl_ID = ? LIMIT 1`,
+      [user_id],
     );
-
-    if (!rows.length) {
-      return res.status(400).json({ error: "invalid" });
-    }
 
     const emp = rows[0];
+    const otpHash = passwordReset.otpHash(user_id, otp);
 
-    if (emp.exittype && emp.exittype.trim() !== "") {
-      return res
-        .status(403)
-        .json({ error: "Account deactivated. Contact administrator." });
+    if (!emp || isInactive(emp) || emp.reset_hash !== otpHash) {
+      if (attempts_left > 0) return notValid(res, "invalid", { attempts_left });
+      if (emp && emp.reset_hash) {
+        await pool.query(
+          `UPDATE hr_employees SET reset_hash = NULL, reset_expires_at = NULL
+           WHERE Empl_ID = ? AND reset_hash = ?`,
+          [emp.Empl_ID, emp.reset_hash],
+        );
+      }
+      return notValid(res, "locked");
     }
 
-    if (new Date(emp.reset_expires_at) < new Date()) {
-      return res.status(400).json({ error: "expired" });
-    }
+    if (passwordReset.expired(emp)) return notValid(res, "expired");
 
-    const passwordHash = await argon.hash(new_password);
-
-    // Update password AND clear the reset token in the same statement —
-    // this makes the token single-use; it can't be replayed after success.
-    await pool.query(
-      `UPDATE hr_employees
-       SET password = ?, reset_hash = NULL, reset_expires_at = NULL, force_change = 0, password_changed_at = NOW()
-       WHERE Empl_ID = ?`,
-      [passwordHash, emp.Empl_ID],
-    );
-
-    console.log(`✅ Password reset completed for ${emp.Empl_ID}`);
-    return res.json({ message: "Password reset successful" });
+    const code = await passwordReset.issueCode(emp.Empl_ID, otpHash);
+    if (!code) return notValid(res, "invalid", { attempts_left });
+    passwordReset.clearOtpAttempts(user_id);
+    return res.json({ valid: true, user_id: emp.Empl_ID, ...code });
   } catch (err) {
-    console.error("❌ reset-password error:", err);
-    return res.status(500).json({ error: "server_error" });
+    console.error("❌ verify-reset-otp error:", err);
+    return notValid(res, "server_error", {}, 500);
   }
 });
 
 // ─────────────────────────────────────────────────────────────
-// NEW !!!
-// POST /auth/forgot/set-password
-// Resets in hr_employees, syncs to users if payroll user.
+// POST /auth/set-password     (first login)
+// POST /auth/reset-password   (forgot password)
+// { user_id, reset_code, new_password }
+//
+// The only way to set a password without knowing the current one. The service
+// number alone is not enough: reset_code proves the OTP, link or identity
+// check was passed.
 // ─────────────────────────────────────────────────────────────
-router.post("/set-password", async (req, res) => {
-  const { user_id, new_password } = req.body;
+async function setPasswordWithCode(req, res) {
+  const user_id = serviceNumber(req.body?.user_id);
+  const reset_code = text(req.body?.reset_code);
+  const new_password = req.body?.new_password;
 
-  if (!user_id || !new_password) {
+  if (!user_id || typeof new_password !== "string" || !new_password) {
     return res
       .status(400)
       .json({ error: "Service Number and New password are required" });
   }
 
+  const refuse = (reason) =>
+    res.status(403).json({
+      reason,
+      error:
+        "Your verification is missing, has expired or was already used. Go to the login page and start again.",
+    });
+
+  if (!reset_code) return refuse("code_required");
+
   if (new_password.length < 6) {
     return res
       .status(400)
@@ -794,42 +731,49 @@ router.post("/set-password", async (req, res) => {
   try {
     pool.useDatabase(OFFICERS_DB());
 
+    const codeHash = passwordReset.codeHash(user_id, reset_code);
     const [rows] = await pool.query(
-      `SELECT Empl_ID, Surname, OtherName, Title, exittype
-       FROM hr_employees WHERE Empl_ID = ? LIMIT 1`,
-      [user_id],
+      `SELECT Empl_ID, exittype, reset_expires_at, DateLeft
+       FROM hr_employees WHERE Empl_ID = ? AND reset_hash = ? LIMIT 1`,
+      [user_id, codeHash],
     );
 
-    if (!rows.length) {
-      return res.status(400).json({ error: "invalid" });
-    }
-
     const emp = rows[0];
-
-    if (emp.exittype && emp.exittype.trim() !== "") {
+    if (!emp) return refuse("code_invalid");
+    if (passwordReset.expired(emp)) return refuse("code_expired");
+    if (isInactive(emp)) {
       return res
         .status(403)
         .json({ error: "Account deactivated. Contact administrator." });
     }
 
     const passwordHash = await argon.hash(new_password);
+    const changed = passwordSessions.nowSeconds();
 
-    // Update password AND clear the reset token in the same statement —
-    // this makes the token single-use; it can't be replayed after success.
-    await pool.query(
+    // Checks the code again and clears it in the same statement, so two
+    // requests with one code cannot both succeed.
+    const [result] = await pool.query(
       `UPDATE hr_employees
-       SET password = ?, reset_hash = NULL, reset_expires_at = NULL, force_change = 0, password_changed_at = NOW()
-       WHERE Empl_ID = ?`,
-      [passwordHash, emp.Empl_ID],
+       SET password = ?, reset_hash = NULL, reset_expires_at = NULL, force_change = 0,
+           password_changed_at = FROM_UNIXTIME(?), token = NULL
+       WHERE Empl_ID = ? AND reset_hash = ?`,
+      [passwordHash, changed, emp.Empl_ID, codeHash],
     );
+    if (!result.affectedRows) return refuse("code_invalid");
+
+    passwordSessions.passwordChanged(emp.Empl_ID, changed);
+    sessionLock.clearFails(emp.Empl_ID);
 
     console.log(`✅ Password reset completed for ${emp.Empl_ID}`);
     return res.json({ message: "Password reset successful" });
   } catch (err) {
-    console.error("❌ reset-password error:", err);
+    console.error("❌ set-password error:", err);
     return res.status(500).json({ error: "server_error" });
   }
-});
+}
+
+router.post("/reset-password", limits.setPassword, setPasswordWithCode);
+router.post("/set-password", limits.setPassword, setPasswordWithCode);
 
 // ─────────────────────────────────────────────────────────────
 // HELPER: resolveCapabilities

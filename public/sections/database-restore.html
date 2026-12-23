@@ -543,7 +543,7 @@
             const codeNote = db.items.some((it) => it.runsCode)
                 ? `<p class="text-xs text-yellow-800 mb-2">Items marked <span class="px-1 rounded bg-yellow-100">program code</span>
                    (stored procedures, scheduled events, tables with triggers) are part of the payroll program, so they are not
-                   ticked. Restoring an old copy undoes fixes made since the backup. Only a super admin can restore them.</p>`
+                   ticked. Restoring an old copy undoes fixes made since the backup. Only the super admin can restore them.</p>`
                 : "";
             const rows = db.items.map((it) => {
                 const flags = [];
@@ -630,12 +630,12 @@
             }
             if (master) {
                 parts.push('<span class="text-red-700 font-semibold">This is a master restore: it changes data every payroll class uses, and every class is closed to users while it runs.</span>');
-                if (!this.superAdmin) parts.push('<span class="text-red-700">Only a super admin can do a master restore. Untick the items marked "all classes".</span>');
+                if (!this.superAdmin) parts.push('<span class="text-red-700">Only the super admin can do a master restore. Untick the items marked "all classes".</span>');
             }
             if (code.length) {
                 parts.push(this.superAdmin
                     ? `<span class="text-yellow-800 font-semibold">You ticked program code (${code.map(esc).join(", ")}). The versions in this backup replace the current ones, undoing any fixes made since the backup.</span>`
-                    : `<span class="text-red-700">Only a super admin can restore program code. Untick: ${code.map(esc).join(", ")}.</span>`);
+                    : `<span class="text-red-700">Only the super admin can restore program code. Untick: ${code.map(esc).join(", ")}.</span>`);
             }
             parts.push("A safety backup of the current data is taken first.");
             box.innerHTML = parts.join(" ");

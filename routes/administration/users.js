@@ -22,9 +22,8 @@
  *
  * Access (middware/adminAuth.js): listing, creating, editing and deleting
  * users needs the Create User or Control User menu. Anyone may read their
- * own account and change their own name, email and phone (Settings). Only a
- * super admin may give someone a super-admin role or change a super admin's
- * account. Login tokens are never sent back.
+ * own account and change their own name, email and phone (Settings). Nobody
+ * may give a role stronger than their own, or change a stronger administrator. Login tokens are never sent back.
  */
 
 "use strict";
@@ -37,17 +36,43 @@ const jwt = require("jsonwebtoken");
 const verifyToken = require("../../middware/authentication");
 const maintenance = require("../../lib/maintenance");
 const sessionLock = require("../../lib/sessionLock");
+const passwordSessions = require("../../lib/passwordSessions");
+const limits = require("../../middware/authLimits");
+const { text, serviceNumber } = require("../../lib/passwordReset");
 const {
   requireAdminMenu,
   adminAccess,
-  denySuperAdmin,
+  denyTopAdmin,
   canonicalRole,
+  denyStrongerRole,
   sameUser,
   deny,
   REASONS,
 } = require("../../middware/adminAuth");
+const store = require("../../lib/access/store");
+const mfa = require("../../lib/mfa");
+const audit = require("../../lib/auditTrail");
+const pageCookie = require("../../lib/pageCookie");
 
 const USER_MENUS = ["create-user", "control-user"];
+const mfaClaims = (d) => (d && d.mfa ? { mfa: d.mfa, mfa_at: d.mfa_at } : {});
+
+/** Is the caller a HICAD member? */
+const isSystemUser = async (req) => (await store.load(req.user_id)).system;
+
+/** HICAD accounts are not there, except to HICAD members. */
+async function hiddenUser(req, userId) {
+  if (sameUser(userId, req.user_id) || (await isSystemUser(req))) return false;
+  return (await store.load(userId)).system || isSystemRoleName(await roleOfUser(userId));
+}
+async function roleOfUser(userId) {
+  const r = await store.q(`SELECT user_role FROM ${store.t("users")} WHERE user_id = ? LIMIT 1`, [userId]);
+  return r.length ? r[0].user_role : null;
+}
+async function isSystemRoleName(name) {
+  if (!name) return false;
+  return (await store.q(`SELECT 1 FROM ${store.t("roles")} WHERE name = ? AND is_system = 1 LIMIT 1`, [name])).length > 0;
+}
 
 /** A users row without its login token. */
 function publicUser(row) {
@@ -154,6 +179,11 @@ router.post("/login", async (req, res) => {
   console.log("Class selection attempt:", { user_id, payroll_class });
 
   try {
+    if (await passwordSessions.isRevoked(decoded))
+      return res
+        .status(401)
+        .json({ error: "Your password was changed. Please log in again." });
+
     const { databasesToSearch, dbToClass, classToDb } =
       await loadPayrollMapping();
 
@@ -268,7 +298,16 @@ router.post("/login", async (req, res) => {
         .json({ error: "Payroll access not found for this account." });
     }
 
+    // Administrators: the second sign-in step comes first (/auth/mfa).
+    const access = await store.load(authenticatedUser.user_id);
+    if (!(await mfa.satisfied(decoded, access.mfa)))
+      return res.status(403).json({
+        code: "MFA_REQUIRED",
+        error: "Confirm your second sign-in step first.",
+      });
+
     const tokenPayload = {
+      ...mfaClaims(decoded),
       user_id: authenticatedUser.user_id,
       full_name: decoded.full_name,
       email: decoded.email,
@@ -290,6 +329,10 @@ router.post("/login", async (req, res) => {
       decoded.user_id,
     ]);
 
+    pageCookie.setFrom(req, res, tokenPayload, 8 * 3600);
+    await audit
+      .record(req, { action: "signed in to payroll", actor: authenticatedUser.user_id, role: access.role, target: requestedClassName })
+      .catch((e) => console.error("Audit trail:", e.message));
     pool.useDatabase(requestedDb);
     console.log(
       `✅ Class login successful for ${decoded.user_id} → db:${requestedDb}`,
@@ -328,6 +371,7 @@ router.post("/logout", verifyToken.allowLocked, async (req, res) => {
     if (!token && req.query.token) token = req.query.token;
     if (!token) return res.status(403).json({ message: "No token provided" });
     sessionLock.unlock(token);
+    pageCookie.setFrom(req, res, { ...req.token_payload, current_class: undefined }, 8 * 3600);
 
     pool.useDatabase(config.databases.officers);
     await pool.query("UPDATE users SET token = NULL WHERE user_id = ?", [
@@ -354,6 +398,8 @@ router.post("/refresh", async (req, res) => {
       secret: config.jwt.refreshSecret,
     });
     if (message || !decoded) return res.status(400).json({ message });
+    if (await passwordSessions.isRevoked(decoded))
+      return res.status(401).json({ message: "Please Log In." });
 
     const { classToDb } = await loadPayrollMapping();
     const dbName = classToDb[decoded.created_in] || decoded.created_in;
@@ -384,6 +430,7 @@ router.post("/refresh", async (req, res) => {
         primary_class: user.primary_class,
         current_class: decoded.current_class,
         created_in: decoded.created_in,
+        ...mfaClaims(decoded),
       },
       secret: config.jwt.secret,
       time: "8h",
@@ -404,7 +451,9 @@ router.post("/refresh", async (req, res) => {
 router.get("/", verifyToken, requireAdminMenu(...USER_MENUS), async (req, res) => {
   try {
     const [rows] = await pool.query(
-      "SELECT * FROM users ORDER BY full_name ASC",
+      `SELECT u.* FROM users u LEFT JOIN roles r ON r.name = u.user_role
+        WHERE COALESCE(r.is_system, 0) = 0 OR ? ORDER BY u.full_name ASC`,
+      [(await isSystemUser(req)) ? 1 : 0],
     );
     res.json(rows.map(publicUser));
   } catch (err) {
@@ -415,6 +464,8 @@ router.get("/", verifyToken, requireAdminMenu(...USER_MENUS), async (req, res) =
 
 router.get("/:id", verifyToken, async (req, res) => {
   try {
+    if (await hiddenUser(req, req.params.id))
+      return res.status(404).json({ error: "User not found" });
     if (!sameUser(req.params.id, req.user_id)) {
       const access = await adminAccess(req, USER_MENUS);
       if (!access.allowed) return deny(res, 403, REASONS[access.reason]);
@@ -460,10 +511,10 @@ router.post("/", verifyToken, requireAdminMenu(...USER_MENUS), async (req, res) 
             "Service Number, Payroll Class, full name, email, and role are required",
         });
 
-    const known = await canonicalRole(role);
+    const known = await canonicalRole(role, await isSystemUser(req));
     if (!known)
       return res.status(400).json({ error: `There is no role called "${role}".` });
-    if (denySuperAdmin(req, res, "give someone a super-admin role", role, known)) return;
+    if (await denyStrongerRole(req, res, known)) return;
     role = known;
 
     const validStatuses = ["active", "inactive", "suspended"];
@@ -530,9 +581,11 @@ router.put("/:user_id", verifyToken, async (req, res) => {
     // Control User (or a super admin) may edit anyone. Without it, users may
     // only change their own name, email and phone (Settings sends the other
     // fields back read-only; they are ignored).
-    const access = await adminAccess(req, ["control-user"]);
+    if (await hiddenUser(req, req.params.user_id))
+      return res.status(404).json({ error: "User not found" });
+    const access = await adminAccess(req, ["control-user"], "edit");
     if (!access.allowed) {
-      if (!sameUser(req.params.user_id, req.user_id) || access.reason !== "menu")
+      if (!sameUser(req.params.user_id, req.user_id) || !["menu", "mfa"].includes(access.reason))
         return deny(res, 403, REASONS[access.reason]);
       payroll_class = user_role = status = expiry_date = undefined;
     } else {
@@ -543,14 +596,21 @@ router.put("/:user_id", verifyToken, async (req, res) => {
       );
       if (!cur.length) return res.status(404).json({ error: "User not found" });
       const currentRole = cur[0].user_role;
-      if (denySuperAdmin(req, res, "change a super admin's account", currentRole)) return;
+      if (await denyTopAdmin(req, res, "change this account", currentRole)) return;
       if (typeof user_role !== "undefined" && String(user_role).trim() !== String(currentRole || "").trim()) {
-        const known = await canonicalRole(user_role);
+        const known = await canonicalRole(user_role, access.system);
         if (!known)
           return res.status(400).json({ error: `There is no role called "${user_role}".` });
-        if (denySuperAdmin(req, res, "give someone a super-admin role", user_role, known)) return;
+        if (sameUser(req.params.user_id, req.user_id))
+          return deny(res, 403, "You cannot change your own role. Ask another administrator.");
+        if (await denyStrongerRole(req, res, known)) return;
         user_role = known;
       }
+      await audit.record(req, {
+        action: "PUT /api/users/:user_id",
+        role: access.role,
+        detail: { user_id: req.params.user_id, body: audit.redact(req.body) },
+      });
     }
 
     if (typeof status !== "undefined") {
@@ -636,8 +696,11 @@ router.delete("/:user_id", verifyToken, requireAdminMenu("control-user"), async 
       "SELECT user_role FROM users WHERE user_id = ? LIMIT 1",
       [req.params.user_id],
     );
-    if (!cur.length) return res.status(404).json({ error: "User not found" });
-    if (denySuperAdmin(req, res, "delete a super admin's account", cur[0].user_role)) return;
+    if (!cur.length || (await hiddenUser(req, req.params.user_id)))
+      return res.status(404).json({ error: "User not found" });
+    if (await denyTopAdmin(req, res, "delete this account", cur[0].user_role)) return;
+    if (sameUser(req.params.user_id, req.user_id))
+      return deny(res, 403, "You cannot delete your own account.");
     const [result] = await pool.query("DELETE FROM users WHERE user_id = ?", [
       req.params.user_id,
     ]);
@@ -646,6 +709,26 @@ router.delete("/:user_id", verifyToken, requireAdminMenu("control-user"), async 
     res.json({ message: "✅ User deleted", user_id: req.params.user_id });
   } catch (err) {
     console.error("❌ Error deleting user:", err);
+    res.status(500).json({ error: "Database error" });
+  }
+});
+
+// Lost phone: forget the user's 2FA so they set it up again. Never your
+// own, nor that of an administrator who can do more than you. A HICAD
+// member's only by another one, or on the server: scripts/access-admin.js.
+router.post("/:user_id/reset-2fa", verifyToken, async (req, res) => {
+  try {
+    const id = req.params.user_id;
+    if (sameUser(id, req.user_id))
+      return deny(res, 403, "Ask another administrator to reset your 2FA, or use a recovery code.");
+    const role = await roleOfUser(id);
+    if (role === null || (await hiddenUser(req, id)))
+      return res.status(404).json({ error: "User not found" });
+    if (await denyTopAdmin(req, res, "reset this 2FA", role)) return;
+    await mfa.reset(id);
+    res.json({ message: "2FA reset. They will set it up again at their next sign-in." });
+  } catch (err) {
+    console.error("❌ Error resetting 2FA:", err);
     res.status(500).json({ error: "Database error" });
   }
 });
@@ -723,8 +806,11 @@ function identityErrorMsg(
   );
 }
 
-router.post("/verify-identity", async (req, res) => {
-  const { user_id, full_name, primary_class } = req.body;
+router.post("/verify-identity", limits.verifyIdentity, async (req, res) => {
+  // text only: an object here would be turned into SQL by the driver
+  const user_id = serviceNumber(req.body?.user_id);
+  const full_name = text(req.body?.full_name);
+  const primary_class = text(req.body?.primary_class);
   try {
     if (!user_id || !full_name || !primary_class)
       return res
@@ -790,8 +876,11 @@ router.post("/verify-identity", async (req, res) => {
   }
 });
 
-router.post("/reset-password", async (req, res) => {
-  const { user_id, full_name, new_password, primary_class } = req.body;
+router.post("/reset-password", limits.verifyIdentity, async (req, res) => {
+  const user_id = serviceNumber(req.body?.user_id);
+  const full_name = text(req.body?.full_name);
+  const primary_class = text(req.body?.primary_class);
+  const new_password = text(req.body?.new_password);
   try {
     if (!user_id || !full_name || !primary_class || !new_password)
       return res.status(400).json({ error: "All fields are required" });

@@ -1112,6 +1112,10 @@ class NavigationSystem {
           this.cache.set(sectionId, content);
           return content;
         }
+        // Not allowed: show the server's reason, and do not keep it
+        if (response.status === 401 || response.status === 403) {
+          return await response.text();
+        }
       } catch (error) {
         console.warn(`Failed to load from ${path}:`, error);
       }

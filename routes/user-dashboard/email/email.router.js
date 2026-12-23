@@ -5,12 +5,20 @@ const verifyToken = require("../../../middware/authentication");
 const multer = require("multer");
 const emailService = require("./email.service");
 const { upload } = require("./email.utils");
+const fileSniff = require("../../../lib/fileSniff");
+const fs = require("fs");
 
 // ══════════════════════════════════════════════════════════
 // POST /api/messages/upload
 // ══════════════════════════════════════════════════════════
 router.post("/upload", verifyToken, upload.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No file received" });
+
+  // Check the real file content, not the name or the browser-reported type.
+  if (!(await fileSniff.validateUpload(req.file.path, fileSniff.MAIL_KINDS))) {
+    fs.unlink(req.file.path, () => {});
+    return res.status(400).json({ error: "File content does not match an allowed type." });
+  }
 
   try {
     const result = await emailService.handleUpload({

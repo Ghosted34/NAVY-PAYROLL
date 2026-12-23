@@ -8,6 +8,7 @@ const csv = require("csv-parser");
 const fs = require("fs");
 const path = require("path");
 const pool = require("../../config/db"); // mysql2 pool
+const { maySetSignIn } = require("../../lib/access/input");
 const verifyToken = require("../../middware/authentication");
 const companySettings = require("../../controllers/helpers/companySettings");
 const exportFilename = require("../../controllers/helpers/exportFilename");
@@ -535,6 +536,11 @@ router.post(
             );
           }
           // ── END 2210 HANDLING ────────────────────────────────────────────────
+
+          if ("email" in updateData && !(await maySetSignIn(req, emplId))) {
+            results.errors.push({ row: rowNum, Empl_ID: emplId, error: "This is an administrator or emolument officer. Only someone who manages users can change the e-mail address." });
+            continue;
+          }
 
           const fields = Object.keys(updateData);
           const values = Object.values(updateData);

@@ -1,6 +1,7 @@
 // script/reset-password.js
-// Vanilla JS — no frameworks. Reads ?token= from the URL, verifies it against
-// the backend, then handles the new-password submission.
+// Vanilla JS — no frameworks. Forgot password: sets the password with the
+// one-time reset_code from the OTP page, or from the ?token= of an e-mailed
+// link, which is exchanged for one here.
 
 (() => {
   const checkingState = document.getElementById("checking-state");
@@ -98,84 +99,72 @@
   confirmInput.addEventListener("input", validatePasswords);
 
   // ---------------------------------------------------------------------
-  // Read user_id and otp from local storage
+  // The proof saved by the OTP page (sessionStorage, this tab only)
   // ---------------------------------------------------------------------
-  // const params = new URLSearchParams(window.location.search);
-  // const token = params.get("token");
+  let proof = null;
 
-  // if (!token) {
-  //   invalidTitle.textContent = "Missing Reset Token";
-  //   invalidMessage.textContent =
-  //     "No reset token was found in this link. Please request a new password reset.";
-  //   showState(invalidState);
-  //   return;
-  // }
-
-  const raw = localStorage.getItem("reset_token");
-  if (!raw) {
-    invalidTitle.textContent = "Missing Reset OTP";
-    invalidMessage.textContent =
-      "No reset otp was found. Please request a new password reset.";
+  function showInvalid(title, message) {
+    invalidTitle.textContent = title;
+    invalidMessage.textContent = message;
     showState(invalidState);
-    return;
   }
 
-  // ---------------------------------------------------------------------
-  // Verify otp with backend before showing the form
-  // ---------------------------------------------------------------------
-  async function verifyToken() {
-  
-  const parsed = JSON.parse(raw)
-    try {    
-      const res = await fetch(
-        `/auth/users/verify-reset-otp`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({ user_id: parsed.user_id, otp: parsed.otp }),
+  async function loadProof() {
+    const token = new URLSearchParams(window.location.search).get("token");
+
+    if (token) {
+      try {
+        const res = await fetch(`/auth/users/verify-reset-token`, {
+          method: "POST",
           headers: { "Content-Type": "application/json" },
-        },
-      );
-      const data = await res.json();
-
-      if (res.ok && data.valid) {
-        showState(formState);
-        return;
+          body: JSON.stringify({ token }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          sessionStorage.setItem(
+            "password_reset",
+            JSON.stringify({
+              user_id: data.user_id,
+              reset_code: data.reset_code,
+            }),
+          );
+          // The link works once: drop it so that a refresh uses the saved proof
+          window.history.replaceState(null, "", window.location.pathname);
+        } else if (data.reason === "rate_limited") {
+          return showInvalid("Please Wait", data.error);
+        } else if (data.reason === "server_error") {
+          return showInvalid(
+            "Something Went Wrong",
+            "We could not verify this link right now. Please try again shortly.",
+          );
+        } else {
+          return showInvalid(
+            data.reason === "expired" ? "Link Expired" : "Invalid Link",
+            "This reset link has expired or was already used. Please request a new password reset.",
+          );
+        }
+      } catch (err) {
+        console.error("Link verification failed:", err);
+        return showInvalid(
+          "Connection Error",
+          "Could not reach the server. Check your connection and try again.",
+        );
       }
-
-      // Custom messages per reason returned by the backend
-      switch (data.reason) {
-        case "expired":
-          invalidTitle.textContent = "OTP Expired";
-          invalidMessage.textContent =
-            "This password reset OTP has expired. Please request a new one.";
-          break;
-        case "invalid":
-          invalidTitle.textContent = "Invalid OTP";
-          invalidMessage.textContent =
-            "This reset OTP is invalid or has already been used.";
-          break;
-        case "server_error":
-          invalidTitle.textContent = "Something Went Wrong";
-          invalidMessage.textContent =
-            "We could not verify this OTP right now. Please try again shortly.";
-          break;
-        default:
-          invalidTitle.textContent = "OTP Invalid";
-          invalidMessage.textContent =
-            "This password reset OTP could not be verified.";
-      }
-
-      showState(invalidState);
-    } catch (err) {
-      console.error("Token verification failed:", err);
-      invalidTitle.textContent = "Connection Error";
-      invalidMessage.textContent =
-        "Could not reach the server. Check your connection and try again.";
-      showState(invalidState);
     }
+
+    try {
+      proof = JSON.parse(sessionStorage.getItem("password_reset"));
+    } catch {}
+    if (!proof || !proof.user_id || !proof.reset_code) {
+      return showInvalid(
+        "Verification Needed",
+        "Please request a new password reset from the login page.",
+      );
+    }
+    showState(formState);
   }
 
-  verifyToken();
+  loadProof();
 
   // ---------------------------------------------------------------------
   // Submit new password
@@ -191,41 +180,32 @@
     submitBtn.textContent = "Resetting...";
 
     try {
-
-      const parsed = JSON.parse(raw)
       const res = await fetch(`/auth/users/reset-password`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token:`${parsed.user_id}:${parsed.otp}`, new_password: newPassword }),
+        body: JSON.stringify({ ...proof, new_password: newPassword }),
       });
 
       const data = await res.json();
 
       if (res.ok) {
         successModal.classList.remove("hidden");
+        sessionStorage.removeItem("password_reset");
         return;
       }
 
-      // Custom messages for different backend error reasons
-      switch (data.error) {
-        case "expired":
-          showAlert(
-            "Link Expired",
-            "This reset link has expired. Please request a new one from the login page.",
-          );
-          break;
-        case "invalid":
-          showAlert(
-            "Invalid Link",
-            "This reset link is invalid or has already been used.",
-          );
-          break;
-        default:
-          showAlert(
-            "Reset Failed",
-            data.error || "Something went wrong. Please try again.",
-          );
+      if (String(data.reason).startsWith("code_")) {
+        sessionStorage.removeItem("password_reset");
+        invalidTitle.textContent = "Verification Expired";
+        invalidMessage.textContent = data.error;
+        showState(invalidState);
+        return;
       }
+
+      showAlert(
+        "Reset Failed",
+        data.error || "Something went wrong. Please try again.",
+      );
     } catch (err) {
       console.error("Reset password request failed:", err);
       showAlert(

@@ -7,68 +7,22 @@
 // needs a super admin. Hiding the menu is not enough: the API checks
 // the role itself on every call.
 //
-//   requireSync       payroll login (not a staff payslip login) whose role
-//                     has the Payslip Sync menu, or is a sync admin role
-//   requireSyncAdmin  a sync admin role only (approve exporter keys)
+//   requireSync       payroll login whose role has the Payslip Sync menu
+//   requireSyncAdmin  ... with "approve" on it (approve exporter keys)
 //
-// Settings (.env):
-//   SYNC_ADMIN_ROLES  comma list; when unset, the super admin roles
-//                     (Role Management, else SUPER_ADMIN_ROLES; lib/superAdmin.js)
-//   SYNC_MENU_KEYS    menu keys that grant the sync role, default "payslip-sync"
+// The action each call needs is in lib/access/rules.js. SYNC_ADMIN_ROLES and
+// SYNC_MENU_KEYS in .env are no longer read: tick Payslip Sync > Approve in
+// Role Management instead.
 //
 // Use after verifyToken.
 // ============================================================
 
 const db = require("../services/sync/db");
-const { normalize, superAdminRoles, refresh: refreshSuperAdmin } = require("../lib/superAdmin");
+const store = require("../lib/access/store");
 
-const CACHE_MS = 60 * 1000;
-const cache = new Map(); // role name → { ok, at }
-
-function list(v, dflt) {
-  return String(v == null || v === "" ? dflt : v)
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-}
-
-function adminRoles() {
-  const own = process.env.SYNC_ADMIN_ROLES;
-  if (own == null || own === "") return superAdminRoles();
-  return own.split(",").map(normalize).filter(Boolean);
-}
-
-function menuKeys() {
-  return list(process.env.SYNC_MENU_KEYS, "payslip-sync");
-}
-
-function roleOf(req) {
-  return String(req.user_role || "").trim();
-}
-
-function isSyncAdmin(req) {
-  const r = normalize(roleOf(req));
-  return !!r && adminRoles().includes(r);
-}
-
-/** Does this role have one of the Payslip Sync menu keys? (cached 60 s) */
-async function roleHasSyncMenu(role) {
-  const k = role.toLowerCase();
-  const hit = cache.get(k);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.ok;
-  const keys = menuKeys();
-  const [rows] = await db.query(
-    `SELECT 1 FROM ${db.ctl("roles")} r
-       JOIN ${db.ctl("role_menu_permissions")} p ON p.role_id = r.id
-       JOIN ${db.ctl("menu_items")} m ON m.id = p.menu_item_id
-     WHERE r.name = ? AND m.menu_key IN (${keys.map(() => "?").join(", ")})
-     LIMIT 1`,
-    [role, ...keys],
-  );
-  const ok = rows.length > 0;
-  cache.set(k, { ok, at: Date.now() });
-  return ok;
-}
+const MENU = "payslip-sync";
+const roleOf = (req) => String((req.access && req.access.role) || req.user_role || "").trim();
+const isSyncAdmin = (req) => store.can(req.access, MENU, "approve");
 
 function deny(res, status, code, message) {
   return res.status(status).json({ success: false, code, message });
@@ -90,8 +44,8 @@ function payrollLogin(req, res) {
 async function requireSync(req, res, next) {
   try {
     if (!payrollLogin(req, res)) return;
-    await refreshSuperAdmin();
-    if (isSyncAdmin(req) || (await roleHasSyncMenu(roleOf(req)))) {
+    req.access = req.access || (await store.load(req.user_id));
+    if (store.can(req.access, MENU, "view")) {
       await db.refreshClasses(); // payroll classes from py_payrollclass (cached 60 s)
       return next();
     }
@@ -104,8 +58,8 @@ async function requireSync(req, res, next) {
 
 async function requireSyncAdmin(req, res, next) {
   if (!payrollLogin(req, res)) return;
-  await refreshSuperAdmin();
-  if (!isSyncAdmin(req)) return deny(res, 403, "forbidden", "Only a super admin can approve an exporter.");
+  req.access = req.access || (await store.load(req.user_id));
+  if (!isSyncAdmin(req)) return deny(res, 403, "forbidden", "Your role may not approve an exporter.");
   await db.refreshClasses();
   return next();
 }

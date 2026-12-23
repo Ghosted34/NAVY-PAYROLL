@@ -162,7 +162,8 @@ loadSites();
 setInterval(loadSites, RELOAD_MS).unref();
 
 // ── Proxy ──────────────────────────────────────────────────────────────────
-const proxy = httpProxy.createProxyServer({ secure: false });
+// xfwd: tell the app the user's address, which its sign-in limits need
+const proxy = httpProxy.createProxyServer({ secure: false, xfwd: true });
 
 proxy.on("error", (err, req, res) => {
   const app = req && req._site ? req._site.app : APP_NAME;

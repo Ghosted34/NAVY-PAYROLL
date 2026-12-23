@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Confirm it is you</title>
+    <link rel="stylesheet" href="styles/output.css" />
+    <script src="script/company-branding.js"></script>
+    <style>
+      .m-in { width: 100%; padding: 10px 14px; border: 1px solid #94a3b8; border-radius: 6px; font-size: 18px; letter-spacing: 2px; }
+      .m-go { width: 100%; padding: 11px 16px; border: 0; border-radius: 6px; background: #1e40af; color: #fff; font-weight: 600; cursor: pointer; }
+      .m-go:disabled { background: #94a3b8; cursor: default; }
+      .m-alt { width: 100%; padding: 10px 16px; border: 1px solid #1e40af; border-radius: 6px; background: #fff; color: #1e40af; font-weight: 600; cursor: pointer; }
+      .m-link { background: none; border: 0; color: #1e40af; text-decoration: underline; cursor: pointer; padding: 6px 0; }
+      .m-in:focus, .m-go:focus-visible, .m-alt:focus-visible, .m-link:focus-visible { outline: 3px solid #facc15; outline-offset: 1px; }
+      #box > * + * { margin-top: 14px; }
+      .m-codes { display: grid; grid-template-columns: 1fr; gap: 6px; font-family: monospace; font-size: 15px; background: #f1f5f9; padding: 12px; border-radius: 6px; }
+    </style>
+  </head>
+  <body class="bg-gradient-to-br from-blue-100 to-yellow-100 min-h-screen flex items-center justify-center">
+    <main class="bg-white shadow-2xl rounded-xl p-10 w-full max-w-md border-4 border-yellow-300">
+      <div class="flex flex-col items-center mb-6">
+        <img src="photos/logo.png" data-company-logo alt="Nigerian Navy Emblem" class="w-20 h-24 mb-3" />
+        <h1 class="text-2xl font-bold text-center text-blue-700">Confirm it is you</h1>
+      </div>
+      <p id="msg" role="alert" class="text-sm text-red-600" style="min-height: 20px"></p>
+      <div id="box">Loading…</div>
+      <p class="text-center" style="margin-top: 18px">
+        <a href="user-dashboard.html" class="text-sm text-blue-700">Not now: go to my own payslip and messages</a>
+      </p>
+    </main>
+    <script src="script/verify-2fa.js"></script>
+  </body>
+</html>

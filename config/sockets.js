@@ -1,6 +1,7 @@
 const { Server } = require("socket.io");
 const jwt = require("jsonwebtoken");
 const cfg = require("../config");
+const passwordSessions = require("../lib/passwordSessions");
 
 class SocketService {
   // =========================
@@ -62,7 +63,7 @@ class SocketService {
   // =========================
   static setupAuth() {
     console.log("setting up auth");
-    this.io.use((socket, next) => {
+    this.io.use(async (socket, next) => {
       console.log("set up");
       const token = socket.handshake.auth?.token;
 
@@ -75,6 +76,7 @@ class SocketService {
 
       try {
         const decoded = jwt.verify(token, cfg.jwt.secret);
+        if (await passwordSessions.isRevoked(decoded)) throw new Error("signed out");
 
         socket.user = decoded;
         socket.userId = decoded.user_id || decoded.userId || decoded.id;
@@ -145,6 +147,15 @@ class SocketService {
     const socketId = this.userSockets.get(userId);
     if (socketId) {
       this.io.to(socketId).emit(event, payload);
+    }
+  }
+
+  // Close every connection of a user (their password changed)
+  static disconnectUser(userId) {
+    if (!this.io) return;
+    const id = String(userId).toUpperCase();
+    for (const socket of this.io.sockets.sockets.values()) {
+      if (String(socket.userId).toUpperCase() === id) socket.disconnect(true);
     }
   }
 

@@ -35,6 +35,7 @@ const crypto = require("crypto");
 const { AsyncResource } = require("async_hooks");
 const multer = require("multer");
 const jwt = require("jsonwebtoken");
+const passwordSessions = require("../../lib/passwordSessions");
 const mysql = require("mysql2/promise");
 const { pipeline } = require("stream");
 const dbConfig = require("../../config/db-config");
@@ -52,6 +53,13 @@ const {
 } = require("../../services/backup/backupRunner");
 
 const router = express.Router();
+
+// Not offered from a backup file: an old or edited copy would hand out access,
+// undo someone's 2FA or rewrite the audit trail.
+const NEVER_RESTORE = new Set([
+  "roles", "menu_items", "role_menu_permissions", "admin_audit_log",
+  "user_mfa", "user_mfa_recovery",
+]);
 const canRestore = [verifyToken, requireMenu("database-restore")];
 
 const RESTORE_DIR = path.join(process.cwd(), "restores");
@@ -248,7 +256,7 @@ async function buildManifest(analysis, { target, master, names, label }) {
         name: d.name,
         className: names[d.name] || d.name,
         role: d.name === target ? (isMaster ? "class+master" : "class") : "master",
-        items: d.items.map((it) => {
+        items: d.items.filter((it) => !(isMaster && NEVER_RESTORE.has(String(it.name).toLowerCase()))).map((it) => {
           let sharedItem = false;
           if (isMaster) {
             if (it.kind === "routines" || it.kind === "events") sharedItem = true;
@@ -336,10 +344,11 @@ async function waitForQuiet(dbs, onWait) {
 // ----------------------------------------------------------------------------
 // Progress stream (token in the query string: EventSource cannot send headers)
 // ----------------------------------------------------------------------------
-router.get("/progress/:sessionId", (req, res) => {
+router.get("/progress/:sessionId", async (req, res) => {
   let decoded;
   try {
     decoded = jwt.verify(String(req.query.token || ""), process.env.JWT_SECRET);
+    if (await passwordSessions.isRevoked(decoded)) throw new Error("signed out");
   } catch {
     return res.status(401).json({ error: "Please log in" });
   }
