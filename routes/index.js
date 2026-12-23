@@ -156,8 +156,14 @@ const paydedReportRoutes = require("./helpers/puppeteer-gen-reports/paydedReport
 const logServiceRoutes = require("./helpers/logRoutes");
 
 module.exports = (app) => {
+  // Phase 1: keep self-service (personnel) logins out of payroll routes.
+  app.use(require("../middware/requirePayrollGate"));
+  // Phase 2: from here on every route gets its check from lib/access/rules.js;
+  // a route without a rule there is refused.
+  app = require("../lib/access/guard").guarded(app);
   //auth
   app.use("/auth/users", unifiedLoginRoutes);
+  app.use("/auth/mfa", require("./auth/mfa")); // second sign-in step
   app.use("/api/session", sessionLockRoutes); // lock screen
 
   //dashboard
@@ -170,6 +176,7 @@ module.exports = (app) => {
   app.use("/", rolesRoutes);
   app.use("/", switchpayrollclassRoutes);
   app.use("/roles", permissionsRoutes);
+  app.use("/admin-audit", require("./administration/adminAudit"));
   app.use("/payroll-setup", payrollclassSetupRoutes);
   app.use("/payroll-change", payrollclassChangeRoutes);
   app.use("/regno", changeregNoRoutes);

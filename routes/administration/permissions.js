@@ -1,12 +1,17 @@
 // ============================================
-// FILE: routes/administration/role-menu-permissions.js
+// FILE: routes/administration/permissions.js   →  /roles
+//
+// What each role may do on each menu: view, create, edit, delete, approve,
+// export. Checked on every route by lib/access/guard.js.
 // ============================================
 const express = require("express");
-//const path = require('path');
 const pool = require('../../config/db');
 const verifyToken = require('../../middware/authentication');
-const { requireAdminMenu, denySuperAdmin } = require('../../middware/adminAuth');
+const { requireAdminMenu, denyTopAdmin } = require('../../middware/adminAuth');
+const store = require('../../lib/access/store');
 const router = express.Router();
+const { ACTIONS } = store;
+const COLS = ACTIONS.map((a) => `can_${a}`);
 
 // Get all menu items
 router.get("/menu-items", verifyToken, async (req, res) => {
@@ -23,94 +28,91 @@ router.get("/menu-items", verifyToken, async (req, res) => {
   }
 });
 
-// Get permissions for a specific role
+/** The role, unless it is the hidden system owner's. */
+async function roleRow(id) {
+  const [rows] = await pool.query("SELECT id, name FROM roles WHERE id = ? AND is_system = 0", [id]);
+  return rows[0] || null;
+}
+
+// A role's permissions: { "<menu id>": ["view", "edit", …] }
 router.get("/role-permissions/:roleId", verifyToken, async (req, res) => {
-  const { roleId } = req.params;
-  
   try {
-    const [rows] = await pool.query(`
-      SELECT menu_item_id 
-      FROM role_menu_permissions 
-      WHERE role_id = ?
-    `, [roleId]);
-    
-    res.json(rows.map(r => r.menu_item_id));
+    const role = await roleRow(req.params.roleId);
+    if (!role) return res.status(404).json({ error: "Role not found" });
+    const [rows] = await pool.query(
+      `SELECT menu_item_id, ${COLS.join(", ")} FROM role_menu_permissions WHERE role_id = ?`, [role.id]);
+    const out = {};
+    for (const r of rows) out[r.menu_item_id] = ACTIONS.filter((a) => Number(r[`can_${a}`]));
+    res.json(out);
   } catch (err) {
     console.error("❌ Failed to fetch role permissions:", err.message);
     res.status(500).json({ error: "Failed to fetch role permissions" });
   }
 });
 
-// Get user's accessible menus (for frontend to filter sidebar)
+// The caller's own menus and actions, for the sidebar, pages and buttons
 router.get("/my-menus", verifyToken, async (req, res) => {
-  const userId = req.user_id;
-  
   try {
-    // Get user's role name
-    const [userRole] = await pool.query(`
-      SELECT user_role FROM users WHERE user_id = ?
-    `, [userId]);
-    
-    if (!userRole.length) {
-      return res.status(404).json({ error: "User not found" });
-    }
-    
-    const roleName = userRole[0].user_role;
-    
-    // Get role_id from roles table using role name
-    const [role] = await pool.query(`
-      SELECT id FROM roles WHERE name = ?
-    `, [roleName]);
-    
-    if (!role.length) {
-      return res.status(404).json({ error: "Role not found" });
-    }
-    
-    const roleId = role[0].id;
-    
-    // Get accessible menu items for this role
-    const [menus] = await pool.query(`
-      SELECT DISTINCT m.menu_key, m.menu_name, m.menu_order, m.parent_id, m.menu_type
-      FROM menu_items m
-      INNER JOIN role_menu_permissions rmp ON m.id = rmp.menu_item_id
-      WHERE rmp.role_id = ?
-      ORDER BY m.menu_order ASC
-    `, [roleId]);
-    
-    res.json(menus);
+    const access = req.access || (await store.load(req.user_id));
+    if (!access.active || !access.perms.size) return res.json([]);
+    const [menus] = await pool.query(
+      "SELECT menu_key, menu_name, menu_order, parent_id, menu_type FROM menu_items WHERE menu_key IN (?) ORDER BY menu_order ASC",
+      [[...access.perms.keys()]]);
+    res.json(menus.map((m) => ({ ...m, actions: [...access.perms.get(m.menu_key)] })));
   } catch (err) {
     console.error("❌ Failed to fetch user menus:", err.message);
     res.status(500).json({ error: "Failed to fetch user menus" });
   }
 });
 
-// Save role permissions (bulk update)
-// Needs the Role Management menu; a super-admin role's permissions only by a
-// super admin (middware/adminAuth.js).
+// Save a role's permissions: { permissions: { "<menu id>": ["view", …] } }
+//
+// Nobody may change their own role, or give a role something they do not have
+// themselves, so permissions cannot be raised from inside.
 router.post("/role-permissions/:roleId", verifyToken, requireAdminMenu("role-management"), async (req, res) => {
-  const { roleId } = req.params;
-  const { menuItemIds } = req.body;
-
-  if (!Array.isArray(menuItemIds)) {
-    return res.status(400).json({ error: "menuItemIds must be an array" });
+  const wanted = req.body && req.body.permissions;
+  if (!wanted || typeof wanted !== "object" || Array.isArray(wanted)) {
+    return res.status(400).json({ error: "Reload the page and try again: the permissions format has changed." });
   }
 
   try {
-    const [cur] = await pool.query("SELECT name FROM roles WHERE id = ?", [roleId]);
-    if (!cur.length) return res.status(404).json({ error: "Role not found" });
-    if (denySuperAdmin(req, res, "change a super-admin role's permissions", cur[0].name)) return;
-    await pool.query("DELETE FROM role_menu_permissions WHERE role_id = ?", [roleId]);
+    const role = await roleRow(req.params.roleId);
+    if (!role) return res.status(404).json({ error: "Role not found" });
+    if (await denyTopAdmin(req, res, "change its permissions", role.name)) return;
+    if (!req.admin.system && String(role.id) === String(req.admin.roleId))
+      return res.status(403).json({ error: "You cannot change your own role's permissions. Ask another administrator." });
 
-    if (menuItemIds.length > 0) {
-      for (const menuId of menuItemIds) {
-        await pool.query(
-          "INSERT INTO role_menu_permissions (role_id, menu_item_id) VALUES (?, ?)",
-          [roleId, menuId]
-        );
-      }
+    const [menus] = await pool.query("SELECT id, menu_key FROM menu_items");
+    const keyOf = new Map(menus.map((m) => [String(m.id), m.menu_key]));
+    const rows = [], after = new Map();
+    for (const [id, actions] of Object.entries(wanted)) {
+      if (!keyOf.has(id) || !Array.isArray(actions) || actions.some((a) => !ACTIONS.includes(a)))
+        return res.status(400).json({ error: "Unknown menu or action." });
+      if (!actions.length) continue;
+      const set = new Set([...actions, "view"]); // the rest need the page
+      rows.push([role.id, Number(id), ...ACTIONS.map((a) => (set.has(a) ? 1 : 0))]);
+      after.set(keyOf.get(id), new Set([...(after.get(keyOf.get(id)) || []), ...set]));
     }
 
-    res.json({ message: "Permissions updated successfully" });
+    if (!req.admin.system) {
+      store.clear();
+      const before = await store.rolePermissions(role.id);
+      const more = store.exceeds(after, before).filter((x) => {
+        const [m, a] = x.split(":");
+        return !(req.admin.perms.get(m) && req.admin.perms.get(m).has(a));
+      });
+      if (more.length)
+        return res.status(403).json({ error: `You cannot give a role what you do not have yourself: ${more.slice(0, 5).join(", ")}${more.length > 5 ? " …" : ""}.` });
+    }
+
+    await pool.transaction(async (conn) => {
+      const db = store.t("role_menu_permissions");
+      await conn.query(`DELETE FROM ${db} WHERE role_id = ?`, [role.id]);
+      if (rows.length)
+        await conn.query(`INSERT INTO ${db} (role_id, menu_item_id, ${COLS.join(", ")}) VALUES ?`, [rows]);
+    });
+    store.clear();
+    res.json({ message: "Permissions updated successfully", mfa: store.levelFor(after) });
   } catch (err) {
     console.error("❌ Failed to save role permissions:", err.message);
     res.status(500).json({ error: "Failed to save role permissions" });

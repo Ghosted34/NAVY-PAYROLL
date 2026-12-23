@@ -1,6 +1,6 @@
 // script/set-password.js
-// Vanilla JS — no frameworks. Reads ?token= from the URL, verifies it against
-// the backend, then handles the new-password submission.
+// Vanilla JS — no frameworks. First login: sets the password with the one-time
+// reset_code the login page received when the identity check succeeded.
 
 (() => {
   const checkingState = document.getElementById("checking-state");
@@ -98,22 +98,22 @@
   confirmInput.addEventListener("input", validatePasswords);
 
   // ---------------------------------------------------------------------
-  // Read Service Number from local storage
+  // The proof saved by the identity check (sessionStorage, this tab only)
   // ---------------------------------------------------------------------
-  const user_id = localStorage.getItem("user_id");
+  let proof = null;
+  try {
+    proof = JSON.parse(sessionStorage.getItem("password_reset"));
+  } catch {}
 
-  function verifySvcNo() {
-    if (!user_id) {
-      invalidTitle.textContent = "Missing Service Number";
-      invalidMessage.textContent =
-        "No Service Number found. Please go to the login page";
-      showState(invalidState);
-      return;
-    }
-    showState(formState);
+  if (!proof || !proof.user_id || !proof.reset_code) {
+    invalidTitle.textContent = "Verification Needed";
+    invalidMessage.textContent =
+      "Please go to the login page and use 'First Time?' to verify your identity.";
+    showState(invalidState);
+    return;
   }
+  showState(formState);
 
-  verifySvcNo();
   // ---------------------------------------------------------------------
   // Submit new password
   // ---------------------------------------------------------------------
@@ -131,37 +131,29 @@
       const res = await fetch(`/auth/users/set-password`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id, new_password: newPassword }),
+        body: JSON.stringify({ ...proof, new_password: newPassword }),
       });
 
       const data = await res.json();
 
       if (res.ok) {
         successModal.classList.remove("hidden");
-        localStorage.removeItem("user_id")
+        sessionStorage.removeItem("password_reset");
         return;
       }
 
-      // Custom messages for different backend error reasons
-      switch (data.error) {
-        case "expired":
-          showAlert(
-            "Link Expired",
-            "This reset link has expired. Please request a new one from the login page.",
-          );
-          break;
-        case "invalid":
-          showAlert(
-            "Invalid Service Number",
-            "This Service Number is invalid does not exist. Please go to the login page",
-          );
-          break;
-        default:
-          showAlert(
-            "Password Creation Failed",
-            data.error || "Something went wrong. Please try again.",
-          );
+      if (String(data.reason).startsWith("code_")) {
+        sessionStorage.removeItem("password_reset");
+        invalidTitle.textContent = "Verification Expired";
+        invalidMessage.textContent = data.error;
+        showState(invalidState);
+        return;
       }
+
+      showAlert(
+        "Password Creation Failed",
+        data.error || "Something went wrong. Please try again.",
+      );
     } catch (err) {
       console.error("Set password request failed:", err);
       showAlert(

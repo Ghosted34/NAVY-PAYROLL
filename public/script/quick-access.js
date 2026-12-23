@@ -496,7 +496,7 @@ class QuickAccessManager {
 
     // Define default quick access items (fallback if backend has no data)
     this.roleDefaults = {
-      HICAD: [
+      ADMINISTRATOR: [
         "save-payroll-files",
         "calculation-reports",
         "database-backup",

@@ -486,6 +486,7 @@ class PersonnelManager {
           <button onclick="window.personnelManager.viewUser('${u.user_id}')" class="px-2 py-1 bg-blue-600 text-white text-xs rounded mr-1 hover:bg-blue-700">View</button>
           <button onclick="window.personnelManager.startEdit('${u.user_id}')" class="px-2 py-1 bg-green-600 text-white text-xs rounded mr-1 hover:bg-green-700">Edit</button>
           <button onclick="window.personnelManager.deleteUser('${u.user_id}')" class="px-2 py-1 bg-red-600 text-white text-xs rounded hover:bg-red-700">Delete</button>
+          <button data-right="edit" onclick="window.personnelManager.reset2fa('${u.user_id}')" class="px-2 py-1 bg-blue-600 text-white text-xs rounded hover:bg-blue-700">Reset 2FA</button>
         </td>
       </tr>
     `).join('');
@@ -723,6 +724,18 @@ class PersonnelManager {
       btn.disabled = false;
       btn.textContent = 'Save Changes';
     }
+  }
+
+  // Lost phone: they set 2FA up again at their next sign-in
+  async reset2fa(id) {
+    const confirmed = await AlertModal.show({
+      type: 'confirm', title: 'Reset 2FA', showCancel: true, okText: 'Reset',
+      message: `Reset the second sign-in step for ${id}? Check who is asking first, in person or on a number you already have. Their authenticator app and recovery codes stop working.`
+    });
+    if (!confirmed) return;
+    const res = await auth.fetchWithAuth(`/api/users/${encodeURIComponent(id)}/reset-2fa`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    await AlertModal.show({ type: res.ok ? 'success' : 'error', title: res.ok ? 'Done' : 'Not Done', message: data.message || data.error || 'Could not reset 2FA.' });
   }
 
   async deleteUser(id) {

@@ -15,11 +15,14 @@ async function loadUserMenuPermissions() {
 
     if (!res.ok) {
       console.error("Failed to fetch user menus");
+      userAccessibleMenus = []; // show nothing rather than everything
+      filterSidebarMenus();
       return;
     }
 
     userAccessibleMenus = await res.json();
     filterSidebarMenus();
+    applyActionRights();
   } catch (err) {
     console.error("Error loading menu permissions:", err);
   }
@@ -36,14 +39,8 @@ function filterSidebarMenus() {
   // Get all parent menu keys (if user has access to child, they need to see parent)
   const parentKeys = new Set();
   userAccessibleMenus.forEach((menu) => {
-    if (menu.parent_id) {
-      const parent = userAccessibleMenus.find(
-        (m) => m.menu_key === getParentKey(menu.menu_key),
-      );
-      if (parent) {
-        parentKeys.add(parent.menu_key);
-      }
-    }
+    const parent = getParentKey(menu.menu_key);
+    if (parent) parentKeys.add(parent); // a page needs its menu, ticked or not
   });
 
   // Combine both sets
@@ -114,6 +111,7 @@ function getParentKey(childKey) {
     "company-profile": "administration",
     "monthly-yearly-processing": "administration",
     "yearly-processing": "administration",
+    "admin-audit": "administration",
 
     // Personnel Profile menu items
     "add-personnel": "personel-profile",
@@ -129,6 +127,7 @@ function getParentKey(childKey) {
     "input-documentation": "data-entry",
     "arrears-calculations": "data-entry",
     "adjustments": "data-entry",
+    "payded-validation": "data-entry",
 
     // File Update menu items
     "save-payroll-files": "file-update",
@@ -140,6 +139,8 @@ function getParentKey(childKey) {
     // Payroll Calculations menu items
     "payroll-calculations": "payroll-calculations",
     "calculation-reports": "payroll-calculations",
+    "back-up": "payroll-calculations",
+    "restore": "payroll-calculations",
 
     // Reference Tables menu items
     "overtime-information": "reference-tables",
@@ -210,9 +211,76 @@ window.refreshMenuPermissions = loadUserMenuPermissions;
 // BONUS: Function to check if user has access to a specific menu
 // Use this before showing sections or performing actions
 // ============================================
-function userHasAccess(menuKey) {
-  return userAccessibleMenus.some((menu) => menu.menu_key === menuKey);
+function userHasAccess(menuKey, action = "view") {
+  return userAccessibleMenus.some(
+    (menu) => menu.menu_key === menuKey && (menu.actions || []).includes(action),
+  );
 }
+
+// ============================================
+// Buttons: hide what the role may not do on the open page. The server refuses
+// it anyway. A button's right is read from its words; to set it by hand add
+// data-right="edit" (or data-right="none" to leave it alone).
+// ============================================
+const SECTION_MENUS = {
+  "role-permissions": ["role-management"],
+  "view-personnel": ["current-personnel", "old-personnel"],
+  "add-personnel": ["add-personnel", "current-personnel"],
+  "payded-batch-list": ["payments-deductions-upload"],
+  "exited-members": ["listof-exited-members"],
+};
+const BUTTON_RIGHTS = [
+  [/\b(cancel|close|back|return|template|sample|filter|search|retry|view)\b/, null],
+  [/\b(delete|remove)\b/, ["delete"]],
+  [/\b(export|download|excel|pdf|print)\b/, ["export"]],
+  [/\b(approve|verify|lock|unlock|process|calculate|recalculate|restore|withdraw|rollback|golive)\b/, ["approve"]],
+  [/\b(edit|update|modify)\b/, ["edit"]],
+  [/\b(add|new|create|upload|import)\b/, ["create"]],
+  [/\b(save|submit)\b/, ["create", "edit"]],
+];
+
+function rightOf(el) {
+  const set = el.getAttribute("data-right");
+  if (set) return set === "none" ? null : set.split(",");
+  const words = `${el.textContent} ${el.id} ${(el.getAttribute("onclick") || "").split("(")[0]}`
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[^A-Za-z]+/g, " ")
+    .toLowerCase();
+  const hit = BUTTON_RIGHTS.find(([re]) => re.test(words));
+  return hit ? hit[1] : null;
+}
+
+function applyActionRights() {
+  const section = window.location.hash.slice(1);
+  const main = document.querySelector("main");
+  if (!section || !main || !userAccessibleMenus.length) return;
+  const menus = SECTION_MENUS[section] || [section];
+  if (!menus.some((m) => userHasAccess(m))) return; // the page itself says so
+  main.querySelectorAll("button, input[type=submit], a[onclick]").forEach((el) => {
+    const right = rightOf(el);
+    const ok = !right || right.some((a) => menus.some((m) => userHasAccess(m, a)));
+    if (!ok) {
+      el.setAttribute("data-no-right", "");
+      el.style.setProperty("display", "none", "important");
+    } else if (el.hasAttribute("data-no-right")) {
+      el.removeAttribute("data-no-right");
+      el.style.removeProperty("display");
+    }
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const main = document.querySelector("main");
+  if (!main) return;
+  let due = null;
+  new MutationObserver(() => {
+    if (due) return;
+    due = setTimeout(() => {
+      due = null;
+      applyActionRights();
+    }, 60);
+  }).observe(main, { childList: true, subtree: true });
+});
 
 // Example usage:
 // if (userHasAccess('role-management')) {

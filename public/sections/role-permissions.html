@@ -27,7 +27,7 @@
         <i class="fas fa-info-circle text-blue-600 mt-1"></i>
         <div>
           <p class="text-sm font-medium text-gray-800" id="roleInfoText"></p>
-          <p class="text-xs text-gray-600 mt-1">Click "Configure Permissions" to manage menu access</p>
+          <p class="text-xs text-gray-600 mt-1">Click "Configure Permissions" to choose what this role may do on each page</p>
         </div>
       </div>
     </div>
@@ -127,7 +127,8 @@
   let allMenuItems = [];
   let currentRoleId = null;
   let currentRoleName = '';
-  let selectedPermissions = new Set();
+  const ACTIONS = ['view', 'create', 'edit', 'delete', 'approve', 'export'];
+  let permissions = {}; // menu id → Set of actions
   let rootMenus = [];
   let currentSection = 0;
 
@@ -139,7 +140,7 @@
         headers: { 'Authorization': `Bearer ${token}` }
       });
       
-      const roles = await res.json();
+      const roles = (await res.json()).filter((r) => !r.is_system);
       
       roleSelect.innerHTML = '<option value="">-- Select a Role --</option>';
       roles.forEach(role => {
@@ -177,15 +178,14 @@
         headers: { 'Authorization': `Bearer ${token}` }
       });
       
-      const permissions = await res.json();
-      selectedPermissions = new Set(permissions);
+      const saved = await res.json();
+      permissions = {};
+      for (const [id, actions] of Object.entries(saved)) permissions[id] = new Set(actions);
       
       // Auto-enable Dashboard for everyone
       const dashboardMenu = allMenuItems.find(m => m.menu_name.toLowerCase() === 'dashboard');
       if (dashboardMenu) {
-        selectedPermissions.add(dashboardMenu.id);
-        // Also add all Dashboard children
-        selectAllChildren(dashboardMenu.id);
+        permissions[dashboardMenu.id] = new Set(['view']);
       }
     } catch (err) {
       console.error('Failed to fetch permissions:', err);
@@ -227,7 +227,7 @@
     
     emptyState.classList.add('hidden');
     const menu = rootMenus[sectionIndex];
-    const isMenuChecked = selectedPermissions.has(menu.id);
+    const isMenuChecked = !!permissions[menu.id];
     const isDashboard = menu.menu_name.toLowerCase() === 'dashboard';
     
     let html = `
@@ -244,9 +244,17 @@
           ${isDashboard ? '<span class="text-xs px-2 py-1 bg-green-100 text-green-700 rounded">Auto-enabled</span>' : ''}
         </div>
         
-        <div class="space-y-2">
-          ${renderMenuChildren(menu)}
+        <div style="overflow-x:auto">
+          <table class="min-w-full text-sm">
+            <thead><tr class="border-b">
+              <th class="text-left py-2 text-gray-700">Page</th>
+              ${ACTIONS.map(a => `<th class="px-2 py-2 text-gray-700">${a[0].toUpperCase() + a.slice(1)}</th>`).join('')}
+              <th class="px-2 py-2 text-gray-700">All</th>
+            </tr></thead>
+            <tbody>${renderMenuChildren(menu) || renderMenuItem(menu, 0)}</tbody>
+          </table>
         </div>
+        <p class="text-xs text-gray-600">Approve also covers verifying, locking and running something that commits, such as a calculation or month end. Any tick needs View.</p>
       </div>
     `;
     
@@ -278,122 +286,72 @@
     return html;
   }
 
-  // Render menu item recursively
+  const childrenOf = (id) => allMenuItems.filter(m => m.parent_id === id);
+
+  // One row per page, one tick per action
   function renderMenuItem(menu, level) {
-    const isChecked = selectedPermissions.has(menu.id);
-    const hasChildren = menu.children && menu.children.length > 0;
-    const indentClass = level === 0 ? '' : `ml-${Math.min(level * 6, 12)}`;
-    
-    let html = `
-      <div class="${indentClass} border-l-2 ${isChecked ? 'border-blue-500' : 'border-gray-200'} pl-4 py-2">
-        <label class="flex items-center gap-3 cursor-pointer group">
-          <input 
-            type="checkbox" 
-            class="menu-checkbox w-5 h-5 text-blue-600 rounded border-gray-300 focus:ring-2 focus:ring-blue-500"
-            data-menu-id="${menu.id}"
-            ${isChecked ? 'checked' : ''}
-          >
-          <span class="flex-1 text-gray-800 group-hover:text-blue-600 transition-colors">
-            ${menu.menu_name}
-            <span class="text-xs text-gray-500 ml-2">(${menu.menu_type})</span>
-          </span>
-        </label>
-    `;
-    
-    if (hasChildren) {
-      html += '<div class="mt-2 space-y-2">';
-      menu.children.forEach(child => {
-        html += renderMenuItem(child, level + 1);
-      });
-      html += '</div>';
-    }
-    
-    html += '</div>';
-    
-    return html;
+    const have = permissions[menu.id] || new Set();
+    const kids = menu.children || [];
+    return `
+      <tr class="border-b">
+        <td class="py-2 text-gray-800" style="padding-left:${level * 20}px">${menu.menu_name}</td>
+        ${ACTIONS.map(a => `
+          <td class="px-2 py-2 text-center">
+            <input type="checkbox" class="action-checkbox h-4 w-4" data-menu-id="${menu.id}" data-action="${a}"
+              aria-label="${menu.menu_name}: ${a}" ${have.has(a) ? 'checked' : ''}>
+          </td>`).join('')}
+        <td class="px-2 py-2 text-center">
+          <input type="checkbox" class="all-checkbox h-4 w-4" data-menu-id="${menu.id}"
+            aria-label="${menu.menu_name}: all" ${have.size === ACTIONS.length ? 'checked' : ''}>
+        </td>
+      </tr>
+      ${kids.map(c => renderMenuItem(c, level + 1)).join('')}`;
   }
 
-  // Attach checkbox listeners
   function attachCheckboxListeners() {
-    document.querySelectorAll('.menu-checkbox').forEach(cb => {
-      cb.addEventListener('change', handleCheckboxChange);
-    });
+    menuSections.querySelectorAll('.action-checkbox').forEach(cb => cb.addEventListener('change', () => {
+      const id = Number(cb.dataset.menuId), a = cb.dataset.action;
+      const set = permissions[id] || new Set();
+      if (cb.checked) { set.add(a); set.add('view'); }
+      else if (a === 'view') set.clear(); // nothing works without the page
+      else set.delete(a);
+      setMenu(id, set);
+      renderSection(currentSection);
+    }));
+    menuSections.querySelectorAll('.all-checkbox').forEach(cb => cb.addEventListener('change', () => {
+      const every = (id) => {
+        setMenu(id, new Set(cb.checked ? ACTIONS : []));
+        childrenOf(id).forEach(c => every(c.id));
+      };
+      every(Number(cb.dataset.menuId));
+      renderSection(currentSection);
+    }));
   }
 
-  // Attach menu header icon listeners
+  // Store a page's actions; its parent menus follow, so the sidebar shows them
+  function setMenu(id, set) {
+    if (set.size) permissions[id] = set;
+    else delete permissions[id];
+    for (let m = allMenuItems.find(x => x.id === id); m && m.parent_id; ) {
+      const parent = allMenuItems.find(x => x.id === m.parent_id);
+      if (!parent) break;
+      const any = childrenOf(parent.id).some(c => permissions[c.id]);
+      if (any && !permissions[parent.id]) permissions[parent.id] = new Set(['view']);
+      if (!any) delete permissions[parent.id];
+      m = parent;
+    }
+  }
+
+  // The folder icon ticks or clears the whole menu
   function attachMenuHeaderListeners() {
-    document.querySelectorAll('.menu-header-icon').forEach(icon => {
-      icon.addEventListener('click', handleMenuHeaderClick);
-    });
-  }
-
-  // Handle menu header icon click
-  function handleMenuHeaderClick(e) {
-    const menuId = parseInt(e.target.dataset.menuId);
-    const isCurrentlyChecked = selectedPermissions.has(menuId);
-    
-    if (isCurrentlyChecked) {
-      // Uncheck the menu and all its children
-      selectedPermissions.delete(menuId);
-      deselectChildren(menuId);
-    } else {
-      // Check the menu and all its children
-      selectedPermissions.add(menuId);
-      selectAllChildren(menuId);
-      selectParents(menuId);
-    }
-    
-    // Re-render current section
-    renderSection(currentSection);
-  }
-
-  // Handle checkbox change
-  function handleCheckboxChange(e) {
-    const menuId = parseInt(e.target.dataset.menuId);
-    
-    if (e.target.checked) {
-      // Check this menu
-      selectedPermissions.add(menuId);
-      // Auto-check all children recursively
-      selectAllChildren(menuId);
-      // Auto-select all parents up the tree
-      selectParents(menuId);
-    } else {
-      // Uncheck this menu
-      selectedPermissions.delete(menuId);
-      // Auto-uncheck all children recursively
-      deselectChildren(menuId);
-    }
-    
-    // Re-render current section to update visual state
-    renderSection(currentSection);
-  }
-
-  // Select all parent menus up the tree
-  function selectParents(menuId) {
-    const menu = allMenuItems.find(m => m.id === menuId);
-    if (menu && menu.parent_id) {
-      selectedPermissions.add(menu.parent_id);
-      selectParents(menu.parent_id);
-    }
-  }
-
-  // Select all children recursively
-  function selectAllChildren(parentId) {
-    const children = allMenuItems.filter(m => m.parent_id === parentId);
-    children.forEach(child => {
-      selectedPermissions.add(child.id);
-      selectAllChildren(child.id); // Recursive for sub-sub-menus
-    });
-  }
-
-  // Deselect all children recursively
-  function deselectChildren(parentId) {
-    const children = allMenuItems.filter(m => m.parent_id === parentId);
-    children.forEach(child => {
-      selectedPermissions.delete(child.id);
-      deselectChildren(child.id); // Recursive for sub-sub-menus
-    });
+    menuSections.querySelectorAll('.menu-header-icon').forEach(icon => icon.addEventListener('click', () => {
+      const id = Number(icon.dataset.menuId);
+      const on = !permissions[id];
+      const every = (x) => childrenOf(x).forEach(c => { setMenu(c.id, new Set(on ? ACTIONS : [])); every(c.id); });
+      if (childrenOf(id).length) every(id);
+      else setMenu(id, new Set(on ? ACTIONS : []));
+      renderSection(currentSection);
+    }));
   }
 
   // Save permissions
@@ -406,8 +364,7 @@
     // Ensure Dashboard is always included
     const dashboardMenu = allMenuItems.find(m => m.menu_name.toLowerCase() === 'dashboard');
     if (dashboardMenu) {
-      selectedPermissions.add(dashboardMenu.id);
-      selectAllChildren(dashboardMenu.id);
+      permissions[dashboardMenu.id] = new Set(['view']);
     }
     
     try {
@@ -419,7 +376,7 @@
           'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify({
-          menuItemIds: Array.from(selectedPermissions)
+          permissions: Object.fromEntries(Object.entries(permissions).map(([id, set]) => [id, [...set]]))
         })
       });
       
@@ -428,7 +385,7 @@
         closeModal();
       } else {
         const error = await res.json();
-        alert('Error: ' + (error.error || 'Failed to save'));
+        alert(error.error || 'Failed to save');
       }
     } catch (err) {
       console.error('Failed to save permissions:', err);
@@ -479,7 +436,7 @@
     } else {
       roleInfo.classList.add('hidden');
       openModalBtn.disabled = true;
-      selectedPermissions.clear();
+      permissions = {};
     }
   });
 

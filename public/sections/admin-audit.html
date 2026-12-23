@@ -1,0 +1,82 @@
+<div class="p-6">
+  <p class="text-sm text-gray-600 mb-4">Every change, export and administrator sign-in. Entries cannot be edited or deleted here or in the database.</p>
+  <div class="flex items-center gap-2 mb-4" style="flex-wrap:wrap">
+    <input id="auditActor" aria-label="Service number" placeholder="Service number" class="px-4 py-2 border rounded" style="width:170px">
+    <input id="auditSearch" aria-label="Search action or detail" placeholder="Search action or detail" class="px-4 py-2 border rounded" style="width:230px">
+    <label class="text-sm text-gray-700">From <input id="auditFrom" type="date" class="px-2 py-2 border rounded"></label>
+    <label class="text-sm text-gray-700">To <input id="auditTo" type="date" class="px-2 py-2 border rounded"></label>
+    <button id="auditGo" data-right="none" class="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700">Search</button>
+    <button id="auditCheck" data-right="none" class="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700">Check for tampering</button>
+    <button id="auditCsv" data-right="export" class="px-4 py-2 bg-gray-300 rounded hover:bg-gray-400">Export</button>
+  </div>
+  <p id="auditNote" role="status" class="text-sm mb-2"></p>
+  <div class="overflow-x-auto">
+    <table class="min-w-full text-sm text-left border-collapse">
+      <thead class="bg-blue-50 border-b"><tr>
+        <th class="px-4 py-2">Time</th><th class="px-4 py-2">Who</th><th class="px-4 py-2">Role</th><th class="px-4 py-2">Action</th>
+        <th class="px-4 py-2">Result</th><th class="px-4 py-2">Address</th><th class="px-4 py-2">Detail</th>
+      </tr></thead>
+      <tbody id="auditRows"></tbody>
+    </table>
+  </div>
+  <div class="flex items-center gap-2 pt-2">
+    <button id="auditPrev" data-right="none" class="px-4 py-2 border rounded">Newer</button>
+    <span id="auditPage" class="text-sm text-gray-600"></span>
+    <button id="auditNext" data-right="none" class="px-4 py-2 border rounded">Older</button>
+  </div>
+</div>
+<script>
+(function () {
+  const auth = window.authService, $ = (id) => document.getElementById(id);
+  let page = 1;
+  // Whole days in the browser's time, sent as UTC
+  const day = (v, plus) => { const d = new Date(v + "T00:00:00"); d.setDate(d.getDate() + plus); return d.toISOString(); };
+  function query() {
+    const q = new URLSearchParams({ page });
+    if ($("auditActor").value.trim()) q.set("actor", $("auditActor").value.trim());
+    if ($("auditSearch").value.trim()) q.set("search", $("auditSearch").value.trim());
+    if ($("auditFrom").value) q.set("from", day($("auditFrom").value, 0));
+    if ($("auditTo").value) q.set("to", day($("auditTo").value, 1));
+    return q;
+  }
+  function note(text, bad) { $("auditNote").textContent = text; $("auditNote").style.color = bad ? "#b91c1c" : "#166534"; }
+  async function load() {
+    const res = await auth.fetchWithAuth("/admin-audit/?" + query());
+    if (!res.ok) return note("Could not read the audit trail.", true);
+    const d = await res.json();
+    $("auditRows").replaceChildren(...d.rows.map((r) => {
+      const tr = document.createElement("tr");
+      tr.className = "border-b";
+      [new Date(r.at).toLocaleString("en-GB"), r.actor, r.actor_role, r.action, r.status == null ? "started" : r.status, r.ip].forEach((v) => {
+        const td = document.createElement("td"); td.className = "px-4 py-2"; td.textContent = v == null ? "" : v; tr.append(td);
+      });
+      const td = document.createElement("td"); td.className = "px-4 py-2";
+      if (r.detail || r.target) {
+        const x = document.createElement("details"), s = document.createElement("summary"), p = document.createElement("pre");
+        s.textContent = "Show"; p.style.cssText = "white-space:pre-wrap;max-width:420px"; p.textContent = [r.target, r.detail].filter(Boolean).join("\n");
+        x.append(s, p); td.append(x);
+      }
+      tr.append(td);
+      return tr;
+    }));
+    const pages = Math.max(1, Math.ceil(d.total / d.limit));
+    $("auditPage").textContent = d.total ? `Page ${page} of ${pages} (${d.total} entries)` : "No entries match.";
+    $("auditPrev").disabled = page <= 1; $("auditNext").disabled = page >= pages;
+  }
+  $("auditGo").onclick = () => { page = 1; load(); };
+  $("auditPrev").onclick = () => { page--; load(); };
+  $("auditNext").onclick = () => { page++; load(); };
+  $("auditCheck").onclick = async () => {
+    note("Checking…");
+    const v = await (await auth.fetchWithAuth("/admin-audit/verify")).json();
+    if (!v.ok) note(`Problem found: ${v.problem || v.error}`, true);
+    else note(`Intact: ${v.checked} entries checked.${v.locked ? "" : " The database no longer blocks changes to it: tell your system administrator."}`, !v.locked);
+  };
+  $("auditCsv").onclick = async () => {
+    const res = await auth.fetchWithAuth("/admin-audit/export?" + query());
+    if (!res.ok) return;
+    const a = document.createElement("a"); a.href = URL.createObjectURL(await res.blob()); a.download = "admin-audit-trail.csv"; a.click(); URL.revokeObjectURL(a.href);
+  };
+  load();
+})();
+</script>

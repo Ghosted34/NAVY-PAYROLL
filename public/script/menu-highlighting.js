@@ -43,6 +43,7 @@ class MenuHighlighter {
       'role-management': 'administration',
       'create-user': 'administration',
       'control-user': 'administration',
+      'admin-audit': 'administration',
       'payroll-class-setup': 'administration',
       'switch-payroll-class': 'administration',
       'change-payroll-class': 'administration',

@@ -176,7 +176,8 @@ document
           sessionStorage.setItem("_pid", encryptVal(data.user.user_id));
 
           // Go to user dashboard — NOT the payroll dashboard
-          window.location.href = "user-dashboard.html";
+          // (administrators confirm their second step first)
+          window.location.href = data.mfa_required ? "verify-2fa.html" : "user-dashboard.html";
         }, 2500);
       } else {
         await AlertModal.show({
@@ -384,7 +385,14 @@ const SetPasswordManager = {
       const result = await res.json();
 
       if (res.ok) {
-        localStorage.setItem('user_id', payload.user_id)
+        // Proof for the set-password page; this tab only
+        sessionStorage.setItem(
+          "password_reset",
+          JSON.stringify({
+            user_id: result.user.user_id,
+            reset_code: result.reset_code,
+          }),
+        );
         this.close();
         
         window.location.href = "set-password.html";
@@ -426,4 +434,4 @@ if (document.readyState === "loading") {
 
 // Expose to global scope so you can call it from login page
 window.openForgotPassword = () => ForgotPasswordManager.open();
-window.openSetPassword = () => SetPasswordManager.open();
+window.openSetPassword = () => ForgotPasswordManager.open(); // first-time setup now uses the email code flow

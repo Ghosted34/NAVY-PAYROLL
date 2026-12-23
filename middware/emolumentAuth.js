@@ -54,9 +54,9 @@ const pool = require("../config/db");
  * Returns array of { role, scope_type, scope_value }
  */
 async function fetchEmolRoles(userId) {
-  const [rows] = await pool.query(
+  const [rows] = await pool.rawQuery(
     `SELECT role, scope_type, scope_value
-     FROM ef_user_roles
+     FROM \`${pool.getMasterDb()}\`.ef_user_roles
      WHERE user_id = ? AND is_active = 1`,
     [userId],
   );
@@ -167,6 +167,14 @@ function isAdmin(roles) {
 async function attachRoles(req) {
   if (req.emolRoles) return; // already loaded this request
   req.emolRoles = await fetchEmolRoles(req.user_id);
+  // EMOL_ADMIN, FO and CPO count only after the second step (lib/mfa.js).
+  const mfa = require("../lib/mfa");
+  const kept = [];
+  for (const r of req.emolRoles) {
+    if (await mfa.satisfied(req.token_payload, mfa.emolLevel(r.role))) kept.push(r);
+    else req.emolMfaNeeded = true;
+  }
+  req.emolRoles = kept;
   req.isEmolAdmin = isAdmin(req.emolRoles);
 }
 
@@ -252,7 +260,6 @@ const requireEmolRole = (...requiredRoles) => {
 
       const passes = req.emolRoles.some((r) => {
         if (!requiredRoles.includes(r.role)) return false;
-        console.log(`Checking role ${r.role} with ${requiredRoles.join(", ")}`);
 
         switch (r.scope_type) {
           case "GLOBAL":
@@ -271,7 +278,10 @@ const requireEmolRole = (...requiredRoles) => {
       });
 
       if (!passes) {
-        console.log("no passws");
+        if (req.emolMfaNeeded) {
+          const message = "Confirm your second sign-in step to continue.";
+          return res.status(403).json({ code: "MFA_REQUIRED", error: message, message });
+        }
         return res.status(403).json({
           error: `Access denied. Required role: ${requiredRoles.join(" or ")}`,
         });

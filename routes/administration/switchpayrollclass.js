@@ -6,6 +6,13 @@ const { currentDisplayName } = require('../../utils/displayName');
 const pool = require("../../config/db");
 const { assertHierarchyAccess } = require("../../middware/hierarchyGuard");
 const maintenance = require("../../lib/maintenance");
+const pageCookie = require("../../lib/pageCookie");
+
+/** The finished 2FA step goes with the user into the new class. */
+const mfaClaims = (req) => {
+  const { mfa, mfa_at } = req.token_payload || {};
+  return mfa ? { mfa, mfa_at } : {};
+};
 
 const SECRET = process.env.JWT_SECRET;
 
@@ -135,7 +142,9 @@ router.post("/switch-class", verifyToken, async (req, res) => {
       primary_class: req.primary_class,
       current_class: targetDbName,
       created_in: req.created_in || req.primary_class,
+      ...mfaClaims(req),
     };
+    pageCookie.setFrom(req, res, newPayload, 6 * 3600);
 
     const newToken = jwt.sign(newPayload, SECRET, { expiresIn: "6h" });
 
@@ -202,7 +211,9 @@ router.post("/reset-to-primary", verifyToken, async (req, res) => {
       role: req.user_role,
       primary_class: req.primary_class,
       current_class: req.primary_class, // Reset to primary (e.g., back to 'hicaddata')
+      ...mfaClaims(req),
     };
+    pageCookie.setFrom(req, res, newPayload);
 
     const newToken = jwt.sign(newPayload, SECRET, { expiresIn: "24h" });
 

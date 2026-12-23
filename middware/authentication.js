@@ -2,6 +2,7 @@ const jwt = require("jsonwebtoken");
 const config = require("../config");
 const pool = require("../config/db");
 const sessionLock = require("../lib/sessionLock");
+const passwordSessions = require("../lib/passwordSessions");
 const { isInternalReplay } = require("./asyncExport");
 
 const SECRET = config.jwt.secret;
@@ -58,6 +59,11 @@ const authenticate = ({ allowLocked }) => async (req, res, next) => {
 
   // ── 3. Check token matches DB (stored token validation) ───
   try {
+    // Signed in before the password was last changed: that login is over
+    if (await passwordSessions.isRevoked(decoded)) {
+      return res.status(401).json({ message: "Please Log In" });
+    }
+
     // Skip DB token check for:
     // 1. Pre-login tokens (no current_class)
     // 2. Class-switched tokens (current_class !== created_in — new token was never stored in DB)

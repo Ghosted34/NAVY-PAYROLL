@@ -1,14 +1,8 @@
 // script/otp-verify.js
-// Vanilla JS. Reads the service number saved by the forgot-password / first-time
-// step, collects the 6-digit code, exchanges both for a reset token, then hands
-// off to the existing reset-password page (unchanged; reads ?token= from the URL).
-//
-// Contract with the previous step (forgot-password / first-time flow):
-//   localStorage.setItem(
-//     "reset_identifier",
-//     JSON.stringify({ id: serviceNumber, ts: Date.now() })
-//   );
-// A plain string value also works, but without `ts` it never goes stale.
+// Vanilla JS. Reads the service number saved by the forgot-password step
+// (localStorage "reset_identifier"), collects the 6-digit code and exchanges
+// both for a one-time reset_code, which the reset-password page needs. The
+// reset_code is kept in sessionStorage "password_reset" (this tab only).
 
 (() => {
   // ---- Config: adjust to your routes ------------------------------------
@@ -95,14 +89,18 @@
         submitBtn.textContent = "Verified. Redirecting...";
         try {
           localStorage.removeItem(IDENTIFIER_KEY);
-          localStorage.setItem("reset_token", JSON.stringify({ user_id: identifier, otp }));
+          localStorage.removeItem("reset_token"); // left by an older version
         } catch {}
+        sessionStorage.setItem(
+          "password_reset",
+          JSON.stringify({ user_id: data.user_id, reset_code: data.reset_code }),
+        );
         window.location.href = `${RESET_PAGE}`;
 
         return;
       }
 
-      switch (data.error) {
+      switch (data.reason) {
         case "invalid":
           showError(
             typeof data.attempts_left === "number"
@@ -119,10 +117,10 @@
           showError("This code is invalid or has expired. Request a new one.");
           break;
         case "rate_limited":
-          showError("Too many requests. Please wait a few minutes and retry.");
+          showError(data.error);
           break;
         default:
-          showError(data.error || "Something went wrong. Please try again.");
+          showError("Something went wrong. Please try again.");
       }
       otpInput.select();
     } catch (err) {

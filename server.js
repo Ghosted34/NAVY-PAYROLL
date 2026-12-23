@@ -51,9 +51,15 @@ app.use(
       scriptSrcAttr: ["'unsafe-inline'"],
       imgSrc: ["'self'", "data:", "blob:", "https://res.cloudinary.com"],
       frameSrc: ["'self'", "blob:", "data:", "https://res.cloudinary.com"],
+      frameAncestors: ["'self'"],
     },
   }),
 );
+
+app.use(helmet.hsts({ maxAge: 15552000, includeSubDomains: true }));
+app.use(helmet.frameguard({ action: "sameorigin" }));
+app.use(helmet.noSniff());
+app.use(helmet.referrerPolicy({ policy: "same-origin" }));
 
 app.use(morgan("dev"));
 
@@ -91,8 +97,17 @@ app.use(
   }),
 );
 
-// trust proxy when behind load balancer (set in env when needed)
-if (process.env.TRUST_PROXY === "1") app.set("trust proxy", 1);
+// Whose X-Forwarded-For to believe, so that req.ip (sign-in limits, audit log)
+// is the user's address. Default: proxy.js on this machine, or in container
+// mode the one proxy in front. TRUST_PROXY overrides it with the number of
+// proxies in front of the app or a comma list of their addresses.
+const TRUST_PROXY = (process.env.TRUST_PROXY || "").trim();
+app.set(
+  "trust proxy",
+  /^\d+$/.test(TRUST_PROXY)
+    ? Number(TRUST_PROXY)
+    : TRUST_PROXY || (SERVER_MODE === "container" ? 1 : "loopback"),
+);
 
 // built-in body parsers (remove body-parser dependency)
 app.use(express.json({ limit: "50mb" }));
@@ -115,8 +130,12 @@ app.use(
 app.use(notificationMiddleware);
 
 // ── Static files ───────────────────────────────────────────
-app.use(express.static(path.join(__dirname, "public")));
-app.use("/public", serveIndex(path.join(__dirname, "public"), { icons: true }));
+// Page files need a sign-in, and the sections and emolument pages the right to
+// open them (middware/pageGate.js). Scripts, styles and pictures stay open.
+app.use(require("./middware/pageGate"));
+const publicFiles = express.static(path.join(__dirname, "public"));
+app.use((req, res, next) => (req.noStatic ? next() : publicFiles(req, res, next)));
+// Directory listing of /public removed (information exposure); static files are still served above.
 
 // ── Health check ───────────────────────────────────────────
 app.get("/health", (req, res) => {
@@ -129,11 +148,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// ── Error handler ──────────────────────────────────────────
-app.use((err, req, res, next) => {
-  console.error(err.stack || err);
-  res.status(500).json({ error: "Internal Server Error" });
-});
+// ── Error handler is registered after the routes (see startServer). ──
 
 // ── SSL options ────────────────────────────────────────────
 function getSSLOptions() {
@@ -165,6 +180,18 @@ async function startServer() {
   // Long PDF/Excel exports → background jobs (keeps them alive behind Cloudflare)
   require("./middware/asyncExport").mount(app);
   require("./routes")(app);
+  require("./lib/access/startup").check(); // reports only; does not hold up the start
+
+  // Generic error handler — after all routes. The detail is logged on the
+  // server only; the client receives a generic message (no environment,
+  // configuration or internal variable names).
+  app.use((err, req, res, next) => {
+    console.error("Unhandled error:", err && (err.stack || err.message || err));
+    if (res.headersSent) return next(err);
+    res.status(err.status || 500).json({
+      error: "An internal error occurred; please contact the administrator.",
+    });
+  });
 
   const ssl = getSSLOptions();
 
