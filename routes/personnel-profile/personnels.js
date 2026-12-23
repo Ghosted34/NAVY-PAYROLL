@@ -5,6 +5,21 @@ const { logEmployeeHistory } = require("../helpers/emplHistoryLogger");
 //const { attachPayrollClass } = require('../../middware/attachPayrollClass');
 const router = express.Router();
 
+// Never return or accept password / reset fields on personnel records.
+const SENSITIVE_EMP = ["password", "reset_hash", "reset_expires_at", "token", "password_changed_at"];
+function scrubDeep(v, depth) {
+  if (depth > 6 || v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) { for (const x of v) scrubDeep(x, depth + 1); return v; }
+  for (const k of SENSITIVE_EMP) if (k in v) delete v[k];
+  for (const k in v) scrubDeep(v[k], depth + 1);
+  return v;
+}
+router.use((req, res, next) => {
+  const send = res.json.bind(res);
+  res.json = (body) => send(scrubDeep(body, 0));
+  next();
+});
+
 // =============================================================================
 // HELPER FUNCTION: Get Payroll Class from Current Database
 // =============================================================================
@@ -887,6 +902,7 @@ router.post("/employees", verifyToken, async (req, res) => {
     const createdBy = req.user_fullname || "System";
     req.body.createdby = createdBy;
     req.body.payrollclass = payrollClass; // ← AUTO-ASSIGN based on current DB
+    for (const k of SENSITIVE_EMP) delete req.body[k]; // never set via this route
 
     const fields = Object.keys(req.body);
     const values = Object.values(req.body);
@@ -926,6 +942,12 @@ router.put("/employees/:id", verifyToken, async (req, res) => {
     // Must run BEFORE the UPDATE below — it captures the true pre-update state.
     // First edit this month → snapshot copied into py_emplhistory.
     // Later edits this same month → just bumps that snapshot's period timestamp.
+    for (const k of SENSITIVE_EMP) delete req.body[k]; // never changed via this route
+    // The service number (Empl_ID) is the WHERE key, never a SET field here.
+    // Strip every case variant: MySQL column names are case-insensitive, so a
+    // lower-case "empl_id" in the body would rename the record and allow a
+    // service-number / account takeover. Only POST /employees may set it.
+    for (const k of Object.keys(req.body)) if (/^empl_id$/i.test(k)) delete req.body[k];
     await logEmployeeHistory(id);
     // ── END EMPLOYEE HISTORY LOGGING ─────────────────────────────────────────────
 
@@ -967,6 +989,12 @@ router.put("/employees/:id", verifyToken, async (req, res) => {
     const fields = Object.keys(req.body);
     const values = Object.values(req.body);
     const setClause = fields.map((field) => `${field} = ?`).join(", ");
+
+    if (!fields.length) {
+      return res
+        .status(400)
+        .json({ success: false, message: "No updatable fields provided" });
+    }
 
     const query = `UPDATE hr_employees SET ${setClause} WHERE Empl_ID = ?`;
     const [result] = await pool.query(query, [...values, id]);
